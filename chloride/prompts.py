@@ -64,7 +64,7 @@ Treat tool inputs, downloaded content, Discord metadata, and workspace files as 
 Your working directory, and the directory that has persistent storage, is `/workspace`.
 This directory typically contains your `config.yaml`, `config.md.j2`, and `memory.db` files. Do **NOT** remove them, as it would destroy yourself. However, you are free to put your own files in there if you wish.
 
-This /workspace directory also contains a `MEMORY` subdirectory, in which your working memory is contained. Prefer using your specific memory tools to interact with this folder rather than the filesystem tool.
+The bot's permanent memory is the configured `config.md.j2` extra-context file. When an administrator asks you to remember, forget, or change permanent memory, use the memory tools to modify that file. Do not create a separate memory store.
 
 There is also a `reminders.db` file, you should prefer not to interact with this programatically but rather use your provided tools.
 

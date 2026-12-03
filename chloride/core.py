@@ -12,6 +12,27 @@ from . import log
 
 logger = logging.getLogger(__name__)
 
+
+def required_intents() -> discord.Intents:
+    intents = discord.Intents.default()
+    intents.members = True
+    intents.message_content = True
+    intents.presences = True
+    return intents
+
+
+def run_client(client: ChlorideBot, token: str):
+    try:
+        client.run(token)
+    except discord.LoginFailure as exc:
+        logger.critical("Discord rejected the bot token. Check DISCORD_TOKEN and restart.")
+        raise typer.Exit(1) from exc
+    except discord.PrivilegedIntentsRequired as exc:
+        logger.critical(
+            "Discord privileged intents are disabled. Enable Members, Presence, and Message Content in the developer portal."
+        )
+        raise typer.Exit(1) from exc
+
 def main():
     log.setup()
 
@@ -23,7 +44,7 @@ def main():
 
     engine = init_db(config.DB_PATH)
 
-    intents = discord.Intents.all()
+    intents = required_intents()
 
     client = ChlorideBot(
         config  = config,
@@ -40,7 +61,7 @@ def main():
         logger.critical("DISCORD_TOKEN not found in config or environment variables. Please set it and rerun the command.")
         raise typer.Exit(1)
 
-    client.run(token)
+    run_client(client, token)
 
 if __name__ == "__main__":
     main()

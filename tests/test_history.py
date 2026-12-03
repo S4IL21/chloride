@@ -1,0 +1,93 @@
+from datetime import datetime, timezone
+
+from sqlalchemy import create_engine, inspect, text
+from sqlmodel import Session
+
+from chloride.history import Message, SCHEMA_VERSION, init_db, visible_history_statement
+
+
+def test_init_db_is_idempotent(tmp_path):
+    uri = f"sqlite:///{tmp_path / 'history.db'}"
+
+    init_db(uri).dispose()
+    engine = init_db(uri)
+
+    with engine.connect() as connection:
+        version = connection.execute(text(
+            "SELECT version FROM chloride_schema WHERE id = 1"
+        )).scalar_one()
+    assert version == SCHEMA_VERSION
+    assert 'guildsettings' in inspect(engine).get_table_names()
+
+
+def test_init_db_migrates_legacy_automation_table(tmp_path):
+    uri = f"sqlite:///{tmp_path / 'legacy.db'}"
+    legacy = create_engine(uri)
+    with legacy.begin() as connection:
+        connection.execute(text(
+            "CREATE TABLE automation ("
+            "name VARCHAR PRIMARY KEY, event VARCHAR NOT NULL, action VARCHAR NOT NULL, "
+            "payload VARCHAR NOT NULL, channel_id BIGINT, author_id BIGINT NOT NULL, created_at DATETIME NOT NULL)"
+        ))
+        connection.execute(text(
+            "INSERT INTO automation "
+            "(name, event, action, payload, channel_id, author_id, created_at) "
+            "VALUES ('legacy', 'member_join', 'prompt', 'hello', 5, 42, '2026-01-01')"
+        ))
+    legacy.dispose()
+
+    engine = init_db(uri)
+    columns = {column['name'] for column in inspect(engine).get_columns('automation')}
+    with engine.connect() as connection:
+        row = connection.execute(text(
+            "SELECT name, guild_id FROM automation WHERE name = 'legacy'"
+        )).one()
+
+    assert 'guild_id' in columns
+    assert row.name == 'legacy'
+    assert row.guild_id is None
+
+
+def test_init_db_migrates_legacy_message_table_without_losing_rows(tmp_path):
+    uri = f"sqlite:///{tmp_path / 'legacy-message.db'}"
+    legacy = create_engine(uri)
+    with legacy.begin() as connection:
+        connection.execute(text(
+            "CREATE TABLE message ("
+            "id INTEGER PRIMARY KEY, channel_id BIGINT NOT NULL, data VARCHAR NOT NULL, created_at DATETIME NOT NULL)"
+        ))
+        connection.execute(text(
+            "INSERT INTO message (id, channel_id, data, created_at) "
+            "VALUES (1, 5, '{}', '2026-01-01')"
+        ))
+    legacy.dispose()
+
+    engine = init_db(uri)
+    columns = {column['name'] for column in inspect(engine).get_columns('message')}
+    with engine.connect() as connection:
+        row = connection.execute(text(
+            "SELECT id, channel_id, guild_id, author_id, shared FROM message WHERE id = 1"
+        )).one()
+
+    assert {'guild_id', 'author_id', 'shared'}.issubset(columns)
+    assert tuple(row) == (1, 5, None, None, None)
+
+
+def test_visible_history_combines_channel_server_and_personal_scopes(tmp_path):
+    engine = init_db(f"sqlite:///{tmp_path / 'scopes.db'}")
+    timestamp = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    rows = [
+        Message(id=1, channel_id=5, data='legacy-current', created_at=timestamp),
+        Message(id=2, channel_id=6, data='legacy-other', created_at=timestamp),
+        Message(id=3, channel_id=6, guild_id=10, author_id=99, shared=True, data='server-public', created_at=timestamp),
+        Message(id=4, channel_id=7, guild_id=10, author_id=99, shared=False, data='server-private', created_at=timestamp),
+        Message(id=5, channel_id=8, guild_id=20, author_id=42, shared=False, data='personal-other-server', created_at=timestamp),
+    ]
+    with Session(engine) as session:
+        session.add_all(rows)
+        session.commit()
+        visible = session.exec(visible_history_statement(5, 10, 42)).all()
+
+    assert {message.data for message in visible} == {
+        'legacy-current', 'server-public', 'personal-other-server',
+    }

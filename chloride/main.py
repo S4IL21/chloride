@@ -102,9 +102,9 @@ def create(path: Path = typer.Argument(Path('.'))):
                 ratelimit = None,
             ),
             'default': Tier(
-                allowed_tools = ['@memory', '@discord', '@web', '@media'],
+                allowed_tools = ['@discord', '@web', '@media', '@reminders'],
                 allow_chat = True,
-                ratelimit = '6/m'
+                ratelimit = None,
             ),
         },
 
@@ -114,6 +114,10 @@ def create(path: Path = typer.Argument(Path('.'))):
         AI_OPENAI_COMPATIBLE_BASE_URL = None,
         AI_ANTHROPIC_COMPATIBLE_BASE_URL = None,
         AI_EXTRA_CONTEXT_PATH = 'config.md.j2',
+
+        IMAGE_GENERATION_BASE_URL = None,
+        IMAGE_GENERATION_API_KEY = None,
+        IMAGE_GENERATION_MODEL = 'gpt-image-1',
 
         DB_PATH = 'sqlite:///memory.db',
     )
@@ -142,7 +146,7 @@ def create(path: Path = typer.Argument(Path('.'))):
     (path / 'config.yaml').write_text(config)
     (path / 'config.md.j2').write_text(DEFAULT_EXTRA_PROMPT.render(path=path))
     (path / '.gitignore').write_text(
-        'config.yaml\n*.db\nMEMORY/\nservices/\ncapabilities/\nautomations/\n.pending\n'
+        'config.yaml\n*.db\nservices/\ncapabilities/\nautomations/\n.pending\n'
     )
 
     create_dockerfiles(path, force=False)

@@ -2,10 +2,8 @@ import pydantic_ai
 import pydantic_core
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import PrepareTools, Thinking, WebSearch, WebFetch, Hooks
-from pydantic_ai_harness import Coder, Memory, ToolGuardrail, GuardrailResult, TieredCompaction, ClearToolResults, SummarizingCompaction, ClampOversizedMessages, ReportContextUsage, DeduplicateFileReads, PromptInjectionDefender, CapabilityCreation, PydanticAIDocs
+from pydantic_ai_harness import Coder, ToolGuardrail, GuardrailResult, TieredCompaction, ClearToolResults, SummarizingCompaction, ClampOversizedMessages, ReportContextUsage, DeduplicateFileReads, PromptInjectionDefender, CapabilityCreation, PydanticAIDocs
 from pydantic_ai_harness.guardrails import ToolCallInfo
-from pydantic_ai_harness.memory import FileStore
-from pydantic_ai_harness.memory._toolset import list_subfiles
 from pydantic_ai_harness.compaction import ContextUsageEvent
 from pydantic_ai_harness.capability_creation._capability import _DEFAULT_GUIDANCE
 from pydantic_ai.tools import ToolDefinition
@@ -26,6 +24,7 @@ import subprocess as sp
 from enum import Enum
 import mimetypes
 import httpx
+import httpcore
 import ipaddress
 import logging
 import json
@@ -33,7 +32,7 @@ import re
 import time
 from urllib.parse import urljoin, urlparse
 
-from . import config as libcfg, prompts, reminders, moderation, utils
+from . import config as libcfg, prompts, reminders, moderation, utils, integrations
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +43,18 @@ ANALYSIS_MAX_BYTES = 20 * 1024 * 1024
 ANALYSIS_SOURCES = tuple(Path(path).resolve() for path in ATTACHMENT_SOURCES)
 
 MAX_RETRIES = 3
+
+GUILD_CHANNEL_TOOLS = frozenset({
+    'list_guild_channels',
+    'create_guild_channel',
+    'edit_guild_channel',
+    'delete_guild_channel',
+})
+MEMORY_TOOLS = frozenset({
+    'read_memory', 'search_memory', 'write_memory', 'delete_memory',
+})
+MEMORY_FILE_MAX_CHARS = 128_000
+_MEMORY_FILE_LOCK = asyncio.Lock()
 
 @dataclasses.dataclass
 class Deps:
@@ -61,12 +72,96 @@ class Deps:
     attached_files: list[str] = dataclasses.field(default_factory=list)
     status_message: Optional[discord.Message] = None
     context_usage: Optional[ContextUsageEvent] = None
+    allow_guild_admin_tools: bool = True
+    tool_allowlist: Optional[frozenset[str]] = None
+    allow_memory_tools: bool = True
+    generated_files: list[tuple[str, bytes]] = dataclasses.field(default_factory=list)
+
+def _active_channel(ctx: RunContext[Deps]) -> discord.abc.Messageable | None:
+    return ctx.deps.channel or (ctx.deps.message.channel if ctx.deps.message else None)
+
+
+def _active_guild(ctx: RunContext[Deps]) -> tuple[discord.Guild | None, str | None]:
+    channel = _active_channel(ctx)
+    guild = getattr(channel, 'guild', None)
+    message_guild = ctx.deps.message.guild if ctx.deps.message else None
+
+    if guild is None:
+        return None, "This tool requires an active Discord guild channel."
+    if ctx.deps.guild_id is None or guild.id != ctx.deps.guild_id:
+        return None, "The active channel and guild context do not agree."
+    if message_guild is not None and message_guild.id != guild.id:
+        return None, "The active message and guild context do not agree."
+    return guild, None
+
+
+async def _active_guild_member(ctx: RunContext[Deps], guild: discord.Guild) -> discord.Member | None:
+    author_id = ctx.deps.author_id
+    if author_id is None:
+        return None
+
+    author = ctx.deps.message.author if ctx.deps.message else None
+    if isinstance(author, discord.Member) and author.id == author_id and author.guild.id == guild.id:
+        return author
+
+    member = guild.get_member(author_id)
+    if member is not None:
+        return member
+    try:
+        member = await guild.fetch_member(author_id)
+    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+        return None
+    return member if member.guild.id == guild.id and member.id == author_id else None
+
+
+async def _guild_channel_administrator(ctx: RunContext[Deps]) -> tuple[discord.Guild | None, str | None]:
+    guild, error = _active_guild(ctx)
+    if error:
+        return None, error
+    if ctx.deps.author_id is None:
+        return None, "The invoking user is unavailable."
+    if ctx.deps.author_id == guild.owner_id:
+        return guild, None
+
+    member = await _active_guild_member(ctx, guild)
+    if member is None or not member.guild_permissions.administrator:
+        return None, "The invoking user is not this guild's owner or an administrator."
+    return guild, None
+
 
 async def denial_reason(ctx: RunContext[Deps], tool_name: str) -> str | None:
+    client = getattr(ctx.deps, 'client', None)
+    author_id = getattr(ctx.deps, 'author_id', None)
+    if client is not None and author_id is not None and hasattr(client, 'engine'):
+        blocked, _ = moderation.is_blocked(client.engine, author_id)
+        if blocked:
+            return "The invoking user is blocked."
+
     tier: libcfg.Tier = getattr(ctx.deps, 'tier', None)
+    config = getattr(ctx.deps, 'config', None)
+    if config is not None and author_id is not None:
+        roles = []
+        guild, _ = _active_guild(ctx)
+        member = await _active_guild_member(ctx, guild) if guild is not None else None
+        if member is not None:
+            roles = [role.id for role in member.roles]
+        current_tier = config.resolve_tier(author_id, roles)
+    else:
+        current_tier = tier
     if tier is None:
+        return f"Tool {tool_name} requires an authenticated permission tier."
+    tool_allowlist = getattr(ctx.deps, 'tool_allowlist', None)
+    if tool_allowlist is not None and tool_name not in tool_allowlist:
+        return f"Tool {tool_name} is unavailable in this restricted request."
+    if not getattr(ctx.deps, 'allow_memory_tools', True) and tool_name in MEMORY_TOOLS:
+        return f"Tool {tool_name} is unavailable in this isolated request."
+    if current_tier is not None and tier.can_use_tool(tool_name) and current_tier.can_use_tool(tool_name):
         return None
-    return None if tier.can_use_tool(tool_name) else f"The user does not have permission to use tool {tool_name}. This is usually because the user's permission tier is not high enough to grant access to this tool."
+    if tool_name in GUILD_CHANNEL_TOOLS and ctx.deps.allow_guild_admin_tools:
+        _, error = await _guild_channel_administrator(ctx)
+        if error is None:
+            return None
+    return f"The user does not have permission to use tool {tool_name}. This is usually because the user's permission tier is not high enough to grant access to this tool."
 
 async def annotate_unavailable_tools(ctx: RunContext[Deps], tools: list[ToolDefinition]) -> list[ToolDefinition]:
     res = []
@@ -160,19 +255,6 @@ Always fetch the `.md` / `index.md` form, not the browser-rendered HTML page ins
 creation = CapabilityCreation(directory=Path('/workspace/capabilities'), guidance=CAPABILITY_CREATION_GUIDANCE)
 # defined outside the agent constructor so that it can be imported from `bot.py`
 
-def _memory_namespace(ctx: RunContext[Deps]) -> str:
-    if ctx.deps.guild_id:
-        return str(ctx.deps.guild_id)
-    if ctx.deps.message and ctx.deps.message.guild:
-        return str(ctx.deps.message.guild.id)
-
-    owner_id = ctx.deps.author_id or (
-        ctx.deps.message.author.id if ctx.deps.message else None
-    )
-    return f"dm-{owner_id}" if owner_id is not None else "system"
-
-memory_store = FileStore('/workspace/MEMORY')
-
 agent = Agent(
     deps_type = Deps,
     capabilities = [
@@ -197,12 +279,6 @@ agent = Agent(
         PydanticAIDocs(),
         creation,
         Coder(workspace='/workspace'),
-        Memory(
-            memory_store,
-            namespace = _memory_namespace,
-            heading = 'Agent Memory',
-            inject_memory = False,
-        ),
         hooks,
     ],
     retries = 100,
@@ -224,26 +300,87 @@ def system_prompt(ctx: RunContext[Deps]):
     
     return ''
 
-@agent.instructions
-async def memory_context(ctx: RunContext[Deps]):
-    scope = f"{_memory_namespace(ctx)}/main"
-    try:
-        f = await memory_store.read(f"{scope}/MEMORY.md", max_chars=8000)
-        subfiles, truncated = await list_subfiles(memory_store, scope, limit=50)
-    except Exception:
-        return ''
 
-    body = (f.content if f and f.content.strip() else '(empty)')
-    out = ["## Your memory (persistent notes from your previous sessions)", '', body]
-    if subfiles:
-        out += ['', "Other memory files (use `read_memory` or `search_memory`):", *[f"- {p}" for p in subfiles]]
+def _memory_file_path(ctx: RunContext[Deps]) -> Path:
+    configured = getattr(ctx.deps.config, 'AI_EXTRA_CONTEXT_PATH', None)
+    if not configured:
+        raise ValueError('Permanent memory is disabled because AI_EXTRA_CONTEXT_PATH is not configured.')
+    path = Path(configured).resolve()
+    if not path.is_file():
+        raise ValueError(f'Permanent memory file does not exist: {path}')
+    return path
 
-    return '\n'.join(out)
+
+def _validated_memory_content(content: str) -> str:
+    if len(content) > MEMORY_FILE_MAX_CHARS:
+        raise ValueError(f'Permanent memory cannot exceed {MEMORY_FILE_MAX_CHARS} characters.')
+    prompts.env.parse(content)
+    return content
+
+
+async def _replace_memory_file(path: Path, content: str) -> None:
+    _validated_memory_content(content)
+    temporary = path.with_name(f'.{path.name}.tmp')
+    temporary.write_text(content, encoding='utf-8')
+    temporary.replace(path)
+    prompts.env.cache.clear()
+
+
+@agent.tool()
+async def read_memory(ctx: RunContext[Deps]) -> str:
+    """Read permanent bot memory from config.md.j2 before modifying it. Admin only."""
+    async with _MEMORY_FILE_LOCK:
+        return _memory_file_path(ctx).read_text(encoding='utf-8')
+
+
+@agent.tool()
+async def search_memory(ctx: RunContext[Deps], query: str) -> str:
+    """Search permanent bot memory in config.md.j2. Matching lines include line numbers. Admin only."""
+    if not query.strip():
+        raise ValueError('Search query cannot be empty.')
+    async with _MEMORY_FILE_LOCK:
+        lines = _memory_file_path(ctx).read_text(encoding='utf-8').splitlines()
+    matches = [f'{number}: {line}' for number, line in enumerate(lines, 1) if query.casefold() in line.casefold()]
+    return '\n'.join(matches[:100]) or 'No matching memory found.'
+
+
+@agent.tool()
+async def write_memory(ctx: RunContext[Deps], content: str, old_text: str | None = None) -> str:
+    """Modify permanent bot memory in config.md.j2. Omit old_text to append content, or provide unique exact old_text to replace it. Read memory first. Admin only."""
+    async with _MEMORY_FILE_LOCK:
+        path = _memory_file_path(ctx)
+        current = path.read_text(encoding='utf-8')
+        if old_text is None:
+            updated = f"{current.rstrip()}\n\n{content.strip()}\n"
+        else:
+            occurrences = current.count(old_text)
+            if occurrences != 1:
+                raise ValueError(f'old_text must match exactly once; found {occurrences} matches.')
+            updated = current.replace(old_text, content, 1)
+        await _replace_memory_file(path, updated)
+    return 'Permanent memory updated in config.md.j2.'
+
+
+@agent.tool()
+async def delete_memory(ctx: RunContext[Deps], text: str) -> str:
+    """Delete one unique exact passage from permanent bot memory in config.md.j2. Read memory first. Admin only."""
+    if not text:
+        raise ValueError('Text to delete cannot be empty.')
+    async with _MEMORY_FILE_LOCK:
+        path = _memory_file_path(ctx)
+        current = path.read_text(encoding='utf-8')
+        occurrences = current.count(text)
+        if occurrences != 1:
+            raise ValueError(f'Text must match exactly once; found {occurrences} matches.')
+        await _replace_memory_file(path, current.replace(text, '', 1))
+    return 'Permanent memory deleted from config.md.j2.'
+
 
 _GUILD_CTX_CACHE: dict[int, tuple[float, str]] = {} # guild_id -> (time, context)
 _GUILD_CTX_TTL = 60.0 # cache bust after 60 secs
 _MAX_EMOJIS = 200
 _MAX_ROLES = 200
+_MAX_CHANNELS = 200
 
 def _guild_static_context(guild: discord.Guild) -> str:
     hit = _GUILD_CTX_CACHE.get(guild.id)
@@ -267,6 +404,38 @@ def _guild_static_context(guild: discord.Guild) -> str:
         lines.append("### Roles (in hierarchy order)")
         for r in roles:
             lines.append(f"- {r.name} ({len(r.members)} members) -> `<@&{r.id}>`")
+        lines.append('')
+
+    chnls = []
+    count = 0
+    for category, channels in guild.by_category():
+        if category is not None:
+            chnls.append(f"- **{category.name}**")
+            indent = "  - "
+        else:
+            indent = "- "
+        for c in channels:
+            if count >= _MAX_CHANNELS:
+                break
+            kind = type(c).__name__.replace('Channel', '').lower()
+            visible = ''
+            me = getattr(guild, 'me', None)
+            if me is not None:
+                try:
+                    if not c.permissions_for(me).view_channel:
+                        visible = ' [hidden]'
+                except Exception:
+                    visible = ''
+            chnls.append(f"{indent}#{c.name} (<#{c.id}>) [{kind}]{visible}")
+            count += 1
+        if count >= _MAX_CHANNELS:
+            break
+
+    if chnls:
+        lines.append("### Channels")
+        lines += chnls
+        if count >= _MAX_CHANNELS:
+            lines.append("- ...and some more (omitted)")
         lines.append('')
 
     text = '\n'.join(lines)
@@ -477,6 +646,216 @@ class SearchResponse(BaseModel):
     messages: list[Message]
     total_results: int
 
+
+GuildManagedChannel = discord.TextChannel | discord.VoiceChannel | discord.CategoryChannel
+
+
+def _guild_managed_channel(guild: discord.Guild, channel_id: int) -> GuildManagedChannel | None:
+    channel = guild.get_channel(channel_id)
+    if isinstance(channel, (discord.TextChannel, discord.VoiceChannel, discord.CategoryChannel)) and channel.guild.id == guild.id:
+        return channel
+    return None
+
+
+def _guild_message_channel(guild: discord.Guild, channel_id: int) -> discord.abc.Messageable | None:
+    channel = guild.get_channel_or_thread(channel_id)
+    if channel is not None and getattr(channel, 'guild', None) == guild:
+        return channel if isinstance(channel, discord.abc.Messageable) else None
+    return None
+
+
+def _member_can_access_channel(channel, member: discord.Member, *, send: bool = False) -> bool:
+    permissions = channel.permissions_for(member)
+    if not permissions.view_channel:
+        return False
+    if send:
+        return permissions.send_messages_in_threads if isinstance(channel, discord.Thread) else permissions.send_messages
+    return permissions.read_message_history
+
+
+async def _bot_can_manage_channels(ctx: RunContext[Deps], guild: discord.Guild) -> bool:
+    member = guild.me
+    client_user = ctx.deps.client.user if ctx.deps.client else None
+    if member is None and client_user is not None:
+        member = guild.get_member(client_user.id)
+    if member is None and client_user is not None:
+        try:
+            member = await guild.fetch_member(client_user.id)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            return False
+    return bool(member and member.guild_permissions.manage_channels)
+
+
+async def _authorized_channel_guild(ctx: RunContext[Deps], tool_name: str) -> tuple[discord.Guild | None, str | None]:
+    guild, error = _active_guild(ctx)
+    if error:
+        return None, error
+
+    tier = ctx.deps.tier
+    if tier is not None and tier.can_use_tool(tool_name):
+        return guild, None
+    return await _guild_channel_administrator(ctx)
+
+
+def _channel_details(channel: GuildManagedChannel) -> dict[str, Any]:
+    details: dict[str, Any] = {
+        'id': channel.id,
+        'name': channel.name,
+        'type': 'category' if isinstance(channel, discord.CategoryChannel) else ('voice' if isinstance(channel, discord.VoiceChannel) else 'text'),
+        'position': channel.position,
+        'category_id': channel.category_id,
+    }
+    if isinstance(channel, discord.TextChannel):
+        details.update(topic=channel.topic, slowmode_delay=channel.slowmode_delay)
+    return details
+
+
+def _channel_audit_reason(ctx: RunContext[Deps], detail: Optional[str]) -> str:
+    reason = f"Requested through Chloride by user {ctx.deps.author_id}"
+    if detail and detail.strip():
+        reason += f": {detail.strip()[:400]}"
+    return reason[:512]
+
+
+@agent.tool()
+async def list_guild_channels(ctx: RunContext[Deps]) -> list[dict[str, Any]] | str:
+    """List the text, voice, and category channels in the active guild."""
+    guild, error = await _authorized_channel_guild(ctx, 'list_guild_channels')
+    if error:
+        return error
+    return [_channel_details(channel) for channel in guild.channels if isinstance(channel, (discord.TextChannel, discord.VoiceChannel, discord.CategoryChannel))]
+
+
+@agent.tool()
+async def create_guild_channel(
+    ctx: RunContext[Deps],
+    name: str,
+    channel_type: Literal['text', 'voice', 'category'],
+    category_id: Optional[int] = None,
+    topic: Optional[str] = None,
+    reason: Optional[str] = None,
+) -> dict[str, Any] | str:
+    """Create a text, voice, or category channel in the active guild."""
+    guild, error = await _authorized_channel_guild(ctx, 'create_guild_channel')
+    if error:
+        return error
+    if not await _bot_can_manage_channels(ctx, guild):
+        return "I do not have the Manage Channels permission in this guild."
+    if not name.strip():
+        return "Channel name cannot be empty."
+    if channel_type != 'text' and topic is not None:
+        return "Topic is only supported for text channels."
+    if channel_type == 'category' and category_id is not None:
+        return "A category channel cannot be placed inside another category."
+
+    category = None
+    if category_id is not None:
+        category = guild.get_channel(category_id)
+        if not isinstance(category, discord.CategoryChannel) or category.guild.id != guild.id:
+            return "The category was not found in the active guild."
+
+    try:
+        audit_reason = _channel_audit_reason(ctx, reason)
+        if channel_type == 'text':
+            channel = await guild.create_text_channel(name, category=category, topic=topic, reason=audit_reason)
+        elif channel_type == 'voice':
+            channel = await guild.create_voice_channel(name, category=category, reason=audit_reason)
+        else:
+            channel = await guild.create_category(name, reason=audit_reason)
+    except discord.Forbidden:
+        return "Discord denied channel creation. Check the bot's Manage Channels permission and role access."
+    except discord.HTTPException as exc:
+        logger.warning("Discord channel creation failed: %s", exc)
+        return "Discord could not create the channel. Check the supplied name, topic, and category."
+    logger.info("Agent channel created actor=%s guild=%s channel=%s", ctx.deps.author_id, guild.id, channel.id)
+    return _channel_details(channel)
+
+
+@agent.tool()
+async def edit_guild_channel(
+    ctx: RunContext[Deps],
+    channel_id: int,
+    name: Optional[str] = None,
+    topic: Optional[str] = None,
+    slowmode: Optional[int] = None,
+    category_id: Optional[int] = None,
+    reason: Optional[str] = None,
+) -> dict[str, Any] | str:
+    """Edit supported fields on a text, voice, or category channel in the active guild."""
+    guild, error = await _authorized_channel_guild(ctx, 'edit_guild_channel')
+    if error:
+        return error
+    if not await _bot_can_manage_channels(ctx, guild):
+        return "I do not have the Manage Channels permission in this guild."
+
+    channel = _guild_managed_channel(guild, channel_id)
+    if channel is None:
+        return "The channel was not found or is not a supported channel type in the active guild."
+    if name is not None and not name.strip():
+        return "Channel name cannot be empty."
+    if topic is not None and not isinstance(channel, discord.TextChannel):
+        return "Topic is only supported for text channels."
+    if slowmode is not None and not isinstance(channel, discord.TextChannel):
+        return "Slowmode is only supported for text channels."
+    if slowmode is not None and not 0 <= slowmode <= 21600:
+        return "Slowmode must be between 0 and 21600 seconds."
+    if category_id is not None and isinstance(channel, discord.CategoryChannel):
+        return "A category channel cannot be placed inside another category."
+
+    changes: dict[str, Any] = {}
+    if name is not None:
+        changes['name'] = name
+    if topic is not None:
+        changes['topic'] = topic
+    if slowmode is not None:
+        changes['slowmode_delay'] = slowmode
+    if category_id is not None:
+        category = guild.get_channel(category_id)
+        if not isinstance(category, discord.CategoryChannel) or category.guild.id != guild.id:
+            return "The category was not found in the active guild."
+        changes['category'] = category
+    if not changes:
+        return "No supported channel fields were provided to edit."
+
+    try:
+        updated = await channel.edit(**changes, reason=_channel_audit_reason(ctx, reason))
+    except discord.Forbidden:
+        return "Discord denied the channel edit. Check the bot's Manage Channels permission and role access."
+    except discord.HTTPException as exc:
+        logger.warning("Discord channel edit failed: %s", exc)
+        return "Discord could not edit the channel with the supplied values."
+    logger.info("Agent channel edited actor=%s guild=%s channel=%s", ctx.deps.author_id, guild.id, channel.id)
+    return _channel_details(updated)
+
+
+@agent.tool()
+async def delete_guild_channel(ctx: RunContext[Deps], channel_id: int, confirm: bool, reason: Optional[str] = None) -> str:
+    """Delete a supported channel in the active guild. Confirm must explicitly be true."""
+    guild, error = await _authorized_channel_guild(ctx, 'delete_guild_channel')
+    if error:
+        return error
+    if not confirm:
+        return "Deletion was not performed because confirm was not true."
+    if not await _bot_can_manage_channels(ctx, guild):
+        return "I do not have the Manage Channels permission in this guild."
+
+    channel = _guild_managed_channel(guild, channel_id)
+    if channel is None:
+        return "The channel was not found or is not a supported channel type in the active guild."
+    active = _active_channel(ctx)
+    if getattr(active, 'id', None) == channel.id or getattr(active, 'parent_id', None) == channel.id:
+        return "The active response channel cannot be deleted."
+
+    try:
+        await channel.delete(reason=_channel_audit_reason(ctx, reason))
+    except discord.Forbidden:
+        return "Discord denied channel deletion. Check the bot's Manage Channels permission and role access."
+    except discord.HTTPException as exc:
+        logger.warning("Discord channel deletion failed: %s", exc)
+        return "Discord could not delete the channel."
+    logger.info("Agent channel deleted actor=%s guild=%s channel=%s", ctx.deps.author_id, guild.id, channel.id)
+    return f"Deleted channel {channel.name} ({channel.id})."
+
 @agent.tool()
 async def search_discord(
     ctx: RunContext[Deps],
@@ -505,22 +884,94 @@ async def search_discord(
     - Offset:
       - If you want to view page 2, page 3, of results until you find what you are looking for, you can use this. Because each search request returns the total result count as well as the first 20 after your offset.
     """
+    guild, error = _active_guild(ctx)
+    if error:
+        return {"error": error}
+    member = await _active_guild_member(ctx, guild)
+    if member is None:
+        return {"error": "The invoking user could not be resolved in the active server."}
+
+    if search_params.channel_id is not None:
+        try:
+            requested_channel = _guild_message_channel(guild, int(search_params.channel_id))
+        except ValueError:
+            requested_channel = None
+        if requested_channel is None or not _member_can_access_channel(requested_channel, member):
+            return {"error": "You do not have permission to search the requested channel."}
+
     try:
-        # return SearchResponse.model_validate(await ctx.deps.client.http.request(
-        return await ctx.deps.client.http.request(
+        response = await ctx.deps.client.http.request(
             discord.http.Route(
                 method = 'GET',
-                path = f'/guilds/{ctx.deps.message.guild.id}/messages/search'
+                path = f'/guilds/{guild.id}/messages/search'
             ),
             params = search_params.model_dump(mode='json', exclude_none=True),
         )
     except Exception as e:
         return {"error": str(e)}
 
+    if not isinstance(response, dict) or not isinstance(response.get('messages'), list):
+        return {"error": "Discord returned an invalid search response."}
+
+    def visible(message: Any) -> bool:
+        if not isinstance(message, dict):
+            return False
+        try:
+            channel = _guild_message_channel(guild, int(message.get('channel_id')))
+        except (TypeError, ValueError):
+            return False
+        return channel is not None and _member_can_access_channel(channel, member)
+
+    visible_results = []
+    for result in response['messages']:
+        if isinstance(result, list):
+            filtered = [message for message in result if visible(message)]
+            if filtered:
+                visible_results.append(filtered)
+        elif visible(result):
+            visible_results.append(result)
+
+    return {
+        'messages': visible_results,
+        # Discord's total includes hidden channels, so exposing it would leak information.
+        'total_results': len(visible_results),
+    }
+
 @agent.tool()
-def get_user_info(ctx: RunContext[Deps]) -> Union[Member, User]:
-    """Get the information of the user who sent the message."""
-    author = ctx.deps.message.author
+async def get_user_info(ctx: RunContext[Deps], user_id: Optional[int] = None) -> Union[Member, User, str]:
+    """Get public profile and membership information for a user in the active server.
+
+    Pass the user's Discord ID, usually obtained from a mention. If omitted, this
+    returns information about the invoking user. Server lookups include membership
+    information; DM lookups return public account information.
+    """
+    author_id = ctx.deps.author_id
+    if author_id is None:
+        return "The invoking user is unavailable."
+    target_id = user_id or author_id
+
+    if ctx.deps.guild_id is not None:
+        guild, error = _active_guild(ctx)
+        if error:
+            return error
+        member = guild.get_member(target_id)
+        if member is None:
+            try:
+                member = await guild.fetch_member(target_id)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                return "That user is not a member of the active server or could not be resolved."
+        return Member.model_validate(member)
+
+    author = ctx.deps.message.author if ctx.deps.message and ctx.deps.message.author.id == target_id else None
+    if author is None and ctx.deps.client:
+        author = ctx.deps.client.get_user(target_id)
+        if author is None:
+            try:
+                author = await ctx.deps.client.fetch_user(target_id)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                return "That user could not be resolved."
+    if author is None:
+        return "That user could not be resolved."
     if isinstance(author, discord.Member):
         return Member.model_validate(author)
     
@@ -595,8 +1046,10 @@ class FileType(str, Enum):
 
         if not '/' in mimetype: return None
 
+        mimetype = mimetype.split(';', 1)[0].strip().lower()
         mtype, *_ = mimetype.split('/')
 
+        if mimetype == 'application/pdf': return FileType.DOCUMENT
         if mtype in ('image', 'video', 'audio', 'document'): return FileType(mtype)
         if mtype == 'text': return FileType.TXT
 
@@ -614,26 +1067,48 @@ def _safe_analysis_path(value: str) -> Path:
     return path
 
 
+async def _public_addresses(host: str, port: int) -> list[str]:
+    try:
+        addresses = await asyncio.get_running_loop().getaddrinfo(host, port)
+    except OSError as exc:
+        raise ValueError(f"Could not resolve URL host: {exc}") from exc
+
+    public = []
+    for entry in addresses:
+        address = ipaddress.ip_address(entry[4][0])
+        if not address.is_global:
+            raise ValueError("Private, local, and reserved network addresses are not allowed.")
+        if str(address) not in public:
+            public.append(str(address))
+    return public
+
+
 async def _validate_public_url(url: str) -> None:
     parsed = urlparse(url)
     if parsed.scheme not in ('http', 'https') or not parsed.hostname:
         raise ValueError("Only HTTP(S) URLs are supported.")
 
-    try:
-        addresses = await asyncio.get_running_loop().getaddrinfo(
-            parsed.hostname, parsed.port or (443 if parsed.scheme == 'https' else 80)
-        )
-    except OSError as exc:
-        raise ValueError(f"Could not resolve URL host: {exc}") from exc
+    await _public_addresses(parsed.hostname, parsed.port or (443 if parsed.scheme == 'https' else 80))
 
-    for entry in addresses:
-        address = ipaddress.ip_address(entry[4][0])
-        if not address.is_global:
-            raise ValueError("Private, local, and reserved network addresses are not allowed.")
+
+class _PublicNetworkBackend(httpcore.AnyIOBackend):
+    async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        last_error = None
+        for address in await _public_addresses(host, port):
+            try:
+                return await super().connect_tcp(address, port, timeout, local_address, socket_options)
+            except (OSError, httpcore.ConnectError, httpcore.ConnectTimeout) as exc:
+                last_error = exc
+        if last_error is not None:
+            raise last_error
+        raise OSError(f"Could not connect to {host}")
 
 
 async def _download_for_analysis(url: str) -> tuple[bytes, str]:
-    async with httpx.AsyncClient(timeout=20, follow_redirects=False) as client:
+    transport = httpx.AsyncHTTPTransport(trust_env=False)
+    # Pin each connection to an address that this backend validates at connect time.
+    transport._pool._network_backend = _PublicNetworkBackend()
+    async with httpx.AsyncClient(timeout=20, follow_redirects=False, transport=transport) as client:
         current = url
         for _ in range(6):
             await _validate_public_url(current)
@@ -660,6 +1135,29 @@ async def _download_for_analysis(url: str) -> tuple[bytes, str]:
                 return bytes(content), media_type or 'application/octet-stream'
 
     raise ValueError("Too many redirects.")
+
+
+async def analyze_content(model: Model | str, data: bytes, media_type: str, query: Optional[str] = None) -> str:
+    """Analyze untrusted content with the isolated, tool-less analysis agent."""
+    media_type = (media_type or 'application/octet-stream').split(';', 1)[0].strip().lower()
+    if media_type.startswith('text/') or media_type in {
+        'application/json', 'application/xml', 'application/xhtml+xml',
+    }:
+        part = pydantic_ai.TextContent(content=data.decode('utf-8', errors='replace')[:100_000])
+    else:
+        part = pydantic_ai.BinaryContent(data=data, media_type=media_type)
+
+    response = await analysis_agent.run(
+        user_prompt=[part, prompts.CONTENT_SUMMARIZATION_PROMPT.render(query=query)],
+        model=model,
+    )
+    return response.output
+
+
+async def analyze_url(model: Model | str, url: str, query: Optional[str] = None) -> str:
+    """Safely fetch and analyze a public URL without granting the model tools."""
+    data, media_type = await _download_for_analysis(url)
+    return await analyze_content(model, data, media_type, query)
 
 @agent.tool()
 async def analyse_file(ctx: RunContext[Deps], url: str, file_type: FileType, query: Optional[str] = None) -> str:
@@ -700,18 +1198,27 @@ async def analyse_file(ctx: RunContext[Deps], url: str, file_type: FileType, que
 
     if url.startswith('discord://'):
         url = url.removeprefix('discord://').removesuffix('/')
-       
+
+        guild, error = _active_guild(ctx)
+        if error:
+            return error
         if '/' in url:
             cid, mid = url.split('/', 1)
+            try:
+                channel = _guild_message_channel(guild, int(cid))
+            except ValueError:
+                channel = None
         else:
-            cid = ctx.deps.channel or (ctx.deps.message.channel if ctx.deps.message else None)
+            channel = _active_channel(ctx)
             mid = url
 
         try:
-            if isinstance(cid, str):
-                cid = ctx.deps.client.get_channel(int(cid)) if ctx.deps.client else (ctx.deps.channel or (ctx.deps.message.channel if ctx.deps.message else None))
-
-            message = await cid.fetch_message(mid)
+            if channel is None or getattr(channel, 'guild', None) != guild:
+                return "The requested channel was not found in the active guild."
+            member = await _active_guild_member(ctx, guild)
+            if member is None or not _member_can_access_channel(channel, member):
+                return "You do not have permission to read messages in the requested channel."
+            message = await channel.fetch_message(int(mid))
 
             if not message.attachments:
                 return f"Message {mid} has no attachments."
@@ -724,35 +1231,22 @@ async def analyse_file(ctx: RunContext[Deps], url: str, file_type: FileType, que
             return '\n\n'.join(results)
 
         except Exception as e:
-            return f"Failed to fetch message {mid} in channel {cid}: {e}"
+            return f"Failed to fetch message {mid} in the active guild: {e}"
 
     try:
         if url.startswith(('http://', 'https://')):
             data, media_type = await _download_for_analysis(url)
-            if file_type == FileType.TXT:
-                part = pydantic_ai.TextContent(content=data.decode('utf-8', errors='replace'))
-            else:
-                part = pydantic_ai.BinaryContent(data=data, media_type=media_type)
         else:
             path = _safe_analysis_path(url)
-            if path.suffix.lower() in ('.txt', '.md', '.html'):
-                part = pydantic_ai.TextContent(path.read_text(errors='replace'))
-            else:
-                media_type = mimetypes.guess_type(str(path))[0] or 'application/octet-stream'
-                part = pydantic_ai.BinaryContent(data=path.read_bytes(), media_type=media_type)
+            data = path.read_bytes()
+            media_type = mimetypes.guess_type(str(path))[0] or 'application/octet-stream'
     except Exception as e:
         return f"Unable to load file for analysis: {e}"
 
     try:
-        response = await analysis_agent.run(
-            user_prompt = [
-                part,
-                prompts.CONTENT_SUMMARIZATION_PROMPT.render(query=query),
-            ],
-            model = ctx.deps.model,
-        )
-        logger.debug("Summarized content: %s", response.output)
-        return response.output
+        output = await analyze_content(ctx.deps.model, data, media_type, query)
+        logger.debug("Summarized content: %s", output)
+        return output
     except ModelAPIError as e:
         logger.warning("File analysis failed with model error: %s", e.message, exc_info=e)
         return f"There was an API error during the file parsing. See details: {e.message}\n\nThis is likely because your model does not support the specified file type."
@@ -792,6 +1286,96 @@ async def trigger_reboot(ctx: RunContext[Deps]):
 
 PROMPT_BLOCKS = {'on_message', 'on_message_edit', 'on_typing', 'on_raw_typing', 'on_presence_update', 'on_socket_event_type', 'on_socket_raw_receive'} # because they fire too frequently
 
+
+async def _safe_reminder_destination(ctx: RunContext[Deps]) -> tuple[int | None, str | None]:
+    active_channel = _active_channel(ctx)
+    channel_id = getattr(active_channel, 'id', None)
+    if channel_id is None:
+        return None, "Reminders require an active Discord channel."
+
+    if ctx.deps.guild_id is not None:
+        guild, error = _active_guild(ctx)
+        if error:
+            return None, error
+        destination = _guild_message_channel(guild, channel_id)
+        member = await _active_guild_member(ctx, guild)
+        if destination is None or member is None or not _member_can_access_channel(destination, member, send=True):
+            return None, "You do not have permission to receive reminders in this channel."
+    return channel_id, None
+
+
+@agent.tool()
+async def add_reminder(ctx: RunContext[Deps], name: str, message: str, at: datetime) -> str:
+    """Add a one-time personal reminder in the active channel."""
+    if ctx.deps.author_id is None:
+        return "Can't add a reminder without an invoking user."
+    if not name.strip() or not message.strip():
+        return "Reminder name and message cannot be empty."
+    if not ctx.deps.scheduler:
+        return "Reminders are not available."
+    channel_id, error = await _safe_reminder_destination(ctx)
+    if error:
+        return error
+    try:
+        reminder_id = ctx.deps.scheduler.add(
+            'prompt', message.strip(), channel_id, ctx.deps.author_id, ctx.deps.guild_id,
+            at=at, name=name.strip(),
+        )
+    except Exception as exc:
+        logger.warning("Failed to add reminder: %s", exc)
+        return f"Could not add the reminder: {exc}"
+    return f"Reminder '{reminder_id}' scheduled for {at}."
+
+
+@agent.tool()
+async def list_reminders(ctx: RunContext[Deps]) -> list[dict] | str:
+    """List the invoking user's personal reminders."""
+    if ctx.deps.author_id is None:
+        return "Can't list reminders without an invoking user."
+    if not ctx.deps.scheduler:
+        return []
+    return [
+        reminder for reminder in ctx.deps.scheduler.list_all(ctx.deps.author_id)
+        if reminder.get('action') == 'prompt'
+    ]
+
+
+@agent.tool()
+async def edit_reminder(
+    ctx: RunContext[Deps],
+    name: str,
+    message: Optional[str] = None,
+    at: Optional[datetime] = None,
+) -> str:
+    """Edit the message or scheduled time of one of the invoking user's reminders."""
+    if ctx.deps.author_id is None:
+        return "Can't edit a reminder without an invoking user."
+    if message is None and at is None:
+        return "Provide a new message, scheduled time, or both."
+    if message is not None and not message.strip():
+        return "Reminder message cannot be empty."
+    if not ctx.deps.scheduler:
+        return "Reminders are not available."
+    changed = ctx.deps.scheduler.edit(
+        name,
+        ctx.deps.author_id,
+        payload=message.strip() if message is not None else None,
+        at=at,
+    )
+    return "Reminder updated." if changed else "That reminder was not found or does not belong to you."
+
+
+@agent.tool()
+async def remove_reminder(ctx: RunContext[Deps], name: str) -> str:
+    """Remove one of the invoking user's personal reminders."""
+    if ctx.deps.author_id is None:
+        return "Can't remove a reminder without an invoking user."
+    if not ctx.deps.scheduler:
+        return "Reminders are not available."
+    removed = ctx.deps.scheduler.cancel(name, ctx.deps.author_id)
+    return "Reminder removed." if removed else "That reminder was not found or does not belong to you."
+
+
 @agent.tool()
 async def set_automation(
     ctx: RunContext[Deps],
@@ -822,13 +1406,30 @@ async def set_automation(
     triggers = [t for t in (at, every_x_seconds, cron, event) if t]
     if len(triggers) != 1: return "You have to provide exactly **ONE** trigger: `at`, `every_x_seconds`, `cron`, `event`."
 
-    author_id = ctx.deps.author_id or (ctx.deps.message.author.id if ctx.deps.message else None)
-    guild_id  = ctx.deps.guild_id or (ctx.deps.message.guild.id if (ctx.deps.message and ctx.deps.message.guild) else None)
-    channel   = channel_id or (ctx.deps.message.channel.id if ctx.deps.message else None)
+    author_id = ctx.deps.author_id
+    active_channel = _active_channel(ctx)
+    guild_id = ctx.deps.guild_id
+    channel = channel_id or getattr(active_channel, 'id', None)
     if author_id is None:
         return "Can't set an automation without a user to be in charge."
 
+    active_guild = getattr(active_channel, 'guild', None)
+    if guild_id is not None or active_guild is not None:
+        guild, error = _active_guild(ctx)
+        if error:
+            return error
+        destination = _guild_message_channel(guild, channel) if channel is not None else None
+        if destination is None:
+            return "The automation destination must be a message channel in the active guild."
+        member = await _active_guild_member(ctx, guild)
+        if member is None or not _member_can_access_channel(destination, member, send=True):
+            return "You do not have permission to send messages in the automation destination."
+    elif channel_id is not None and channel_id != getattr(active_channel, 'id', None):
+        return "An automation outside a guild can only target the active channel."
+
     if event is not None:
+        if guild_id is None:
+            return "Event automations must be created from a server channel."
         ev = event if event.startswith('on_') else f'on_{event}'
         bare = ev[3:]
         if action == 'prompt' and ev in PROMPT_BLOCKS:
@@ -959,6 +1560,56 @@ async def attach_file(ctx: RunContext[Deps], paths: list[str]) -> str:
     if errors: msg += f"\nSkipped: {errors}"
     return msg
 
+
+@agent.tool()
+async def generate_image(
+    ctx: RunContext[Deps],
+    prompt: str,
+    size: Literal['1024x1024', '1536x1024', '1024x1536'] = '1024x1024',
+) -> str:
+    """Generate an image and attach it to the final Discord response."""
+    if len(ctx.deps.attached_files) + len(ctx.deps.generated_files) >= ATTACHMENT_MAX_COUNT:
+        return f"Attachment limit ({ATTACHMENT_MAX_COUNT}) reached."
+    try:
+        data, extension = await integrations.generate_image(ctx.deps.config, prompt, size)
+    except (ValueError, httpx.HTTPError) as exc:
+        logger.warning("Image generation failed for user %s: %s", ctx.deps.author_id, exc)
+        return "Image generation failed or is not configured."
+
+    ctx.deps.generated_files.append((f'generated.{extension}', data))
+    return "Image generated and attached."
+
+
+@agent.tool()
+async def edit_image(
+    ctx: RunContext[Deps],
+    prompt: str,
+    size: Literal['1024x1024', '1536x1024', '1024x1536'] = '1024x1024',
+) -> str:
+    """Edit the first PNG, JPEG, or WebP image attached to the invoking message."""
+    message = ctx.deps.message
+    attachment = next(
+        (item for item in getattr(message, 'attachments', []) if (item.content_type or '').startswith('image/')),
+        None,
+    )
+    if attachment is None:
+        return "Attach a PNG, JPEG, or WebP image to the message you want me to edit."
+    if attachment.size > integrations.MAX_IMAGE_BYTES:
+        return f"The input image exceeds the {integrations.MAX_IMAGE_BYTES // (1024 * 1024)} MiB limit."
+    if len(ctx.deps.attached_files) + len(ctx.deps.generated_files) >= ATTACHMENT_MAX_COUNT:
+        return f"Attachment limit ({ATTACHMENT_MAX_COUNT}) reached."
+    try:
+        source = await attachment.read(use_cached=True)
+        data, extension = await integrations.edit_image(
+            ctx.deps.config, prompt, source, attachment.filename, size,
+        )
+    except (ValueError, httpx.HTTPError, discord.HTTPException) as exc:
+        logger.warning("Image editing failed for user %s: %s", ctx.deps.author_id, exc)
+        return "Image editing failed or is not configured."
+
+    ctx.deps.generated_files.append((f'edited.{extension}', data))
+    return "Image edited and attached."
+
 def _sup(ctx):
     return getattr(ctx.deps.client, 'supervisor', None) if ctx.deps.client else None
 
@@ -974,67 +1625,37 @@ async def create_service(ctx: RunContext[Deps], name: str, command: list[str], c
     crash unless they crash-loop (3 quick crashes) - then fix the bug and call `restart_service`.
     """
     sup = _sup(ctx)
-    return await sup.create(name, command, cwd=cwd, env=env, autorestart=autorestart) if sup else "Services are not available."
+    return await sup.create(
+        name, command, cwd=cwd, env=env, autorestart=autorestart,
+        owner_id=ctx.deps.author_id, guild_id=ctx.deps.guild_id,
+    ) if sup else "Services are not available."
 
 @agent.tool()
 async def list_services(ctx: RunContext[Deps]) -> list:
     """List all registered services and their status."""
     sup = _sup(ctx)
-    return sup.list_all() if sup else []
+    return sup.list_all(actor_id=ctx.deps.author_id) if sup else []
 
 @agent.tool()
 async def service_status(ctx: RunContext[Deps], name: str) -> dict:
     """Detailed status + recent log tail for one service."""
     sup = _sup(ctx)
-    return sup.status(name) if sup else {'error': 'Services are not available.'}
+    return sup.status(name, actor_id=ctx.deps.author_id) if sup else {'error': 'Services are not available.'}
 
 @agent.tool()
 async def stop_service(ctx: RunContext[Deps], name: str) -> str:
     """Stop a service and keep it stopped across reboots."""
     sup = _sup(ctx)
-    return await sup.stop_service(name) if sup else "Services are not available."
+    return await sup.stop_service(name, actor_id=ctx.deps.author_id) if sup else "Services are not available."
 
 @agent.tool()
 async def restart_service(ctx: RunContext[Deps], name: str) -> str:
     """Restart a service (also clears crash-loop state, e.g. after you fixed a bug)."""
     sup = _sup(ctx)
-    return await sup.restart_service(name) if sup else "Services are not available."
+    return await sup.restart_service(name, actor_id=ctx.deps.author_id) if sup else "Services are not available."
 
 @agent.tool()
 async def remove_service(ctx: RunContext[Deps], name: str) -> str:
     """Stop and permanently remove a service (deletes its manifest)."""
     sup = _sup(ctx)
-    return await sup.remove(name) if sup else "Services are not available."
-
-@agent.tool()
-async def conversation_catchup(ctx: RunContext[Deps], limit: int = 20) -> str:
-    """
-    Read the last `limit` (default 20, max 100) messages in the CURRENT channel as markdown, so you can catch up on recent conversation.
-
-    This is better than `run_code` for reading chat history, because it is less verbose and more structured.
-
-    Messages with attachments include their message ID, so you can use that in `analyse_file` if you wish.
-    """
-
-    channel = ctx.deps.channel or (ctx.deps.message.channel if ctx.deps.message else None)
-    if channel is None: return "No available channel to read."
-
-    limit = max(1, min(limit, 100))
-    try:
-        msgs = [m async for m in channel.history(limit=limit)]
-    except Exception as e: return f"Failed to read channel history: {e}"
-
-    msgs.reverse()
-
-    out = []
-    for m in msgs:
-        ts = m.created_at.strftime('%Y-%m-%d %H:%M UTC')
-        head = f"**{m.author.display_name}** (`{m.author.id}`) · {ts} · message ID {m.id}"
-        if m.reference and m.reference.message_id:
-            head += f" · ↩ reply to `{m.reference.message_id}`"
-        content = utils.clean(m) if m.content else ''
-        out.append(f"{head}\n{content}" if content else head)
-        if m.attachments:
-            out.append("  attachments: " + ", ".join(a.filename for a in m.attachments))
-
-    return '\n\n'.join(out) if out else "No recent messages."
+    return await sup.remove(name, actor_id=ctx.deps.author_id) if sup else "Services are not available."

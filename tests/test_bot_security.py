@@ -1,0 +1,360 @@
+import asyncio
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import discord
+from sqlmodel import Session, select
+
+from chloride.bot import CHANNEL_TOOL_NAMES, ChlorideBot, _reply_or_send, creation
+from chloride.config import Config, Tier
+from chloride.history import GuildSettings, Message, init_db
+
+
+def _config(**kwargs):
+    return Config(AI_MODEL_NAME='test:model', **kwargs)
+
+
+def test_slash_command_surface_excludes_removed_commands(tmp_path):
+    bot = ChlorideBot(
+        _config(DB_PATH=f"sqlite:///{tmp_path / 'bot.db'}"),
+        SimpleNamespace(),
+        'test:model',
+        init_db(f"sqlite:///{tmp_path / 'bot.db'}"),
+        intents=discord.Intents.none(),
+    )
+
+    names = {command.name for command in bot.tree.get_commands()}
+
+    assert {'ask', 'status', 'permissions', 'reset'} <= names
+    assert {'channel-list', 'channel-create', 'channel-edit', 'channel-delete'} <= names
+    assert {
+        'search', 'summarize', 'analyze', 'preview', 'image', 'edit-image', 'reboot',
+        'always-reply', 'always-reply-disable',
+    } <= names
+    assert {'guide', 'interrupt'}.isdisjoint(names)
+    assert bot.allowed_mentions.everyone is False
+    assert bot.allowed_mentions.users is False
+    assert bot.allowed_mentions.roles is False
+    asyncio.run(bot.close())
+
+
+def test_configured_admin_role_is_used_for_global_permissions():
+    config = _config(TIERS={
+        'admin': Tier(allowed_roles_or_user_ids=[7], allowed_tools=['*']),
+        'default': Tier(),
+    })
+    bot = object.__new__(ChlorideBot)
+    bot.config = config
+    user = SimpleNamespace(id=42, roles=[SimpleNamespace(id=7)])
+
+    assert bot._global_tier(user).can_use_tool('run_code')
+
+
+def test_reboot_rejects_server_admin_without_global_access():
+    bot = object.__new__(ChlorideBot)
+    bot.config = _config(TIERS={'default': Tier()})
+    bot.application_info = AsyncMock(return_value=SimpleNamespace(owner=SimpleNamespace(id=99)))
+    guild = SimpleNamespace(id=10, owner_id=42)
+    user = SimpleNamespace(
+        id=42,
+        roles=[],
+        guild=guild,
+        guild_permissions=SimpleNamespace(administrator=True),
+    )
+
+    assert asyncio.run(bot._is_bot_admin_or_owner(user)) is False
+
+
+def test_reboot_accepts_application_owner():
+    bot = object.__new__(ChlorideBot)
+    bot.config = _config(TIERS={'default': Tier()})
+    bot.application_info = AsyncMock(return_value=SimpleNamespace(owner=SimpleNamespace(id=42)))
+    user = SimpleNamespace(id=42, roles=[])
+
+    assert asyncio.run(bot._is_bot_admin_or_owner(user)) is True
+
+
+def test_reboot_respects_explicit_tool_denial():
+    bot = object.__new__(ChlorideBot)
+    bot.config = _config(TIERS={
+        'admin': Tier(allowed_roles_or_user_ids=[42], allowed_tools=['*', '!trigger_reboot']),
+        'default': Tier(),
+    })
+    bot.application_info = AsyncMock(return_value=SimpleNamespace(owner=SimpleNamespace(id=99)))
+    user = SimpleNamespace(id=42, roles=[])
+
+    assert asyncio.run(bot._is_bot_admin_or_owner(user)) is False
+
+
+def test_server_admin_chat_does_not_change_global_tool_tier():
+    config = _config(TIERS={'default': Tier(allow_chat=False)})
+    bot = object.__new__(ChlorideBot)
+    bot.config = config
+    guild = SimpleNamespace(id=10, owner_id=99)
+    user = SimpleNamespace(
+        id=42,
+        guild=guild,
+        guild_permissions=SimpleNamespace(administrator=True),
+        roles=[],
+    )
+
+    allowed, tier = bot._may_chat(user)
+
+    assert allowed
+    assert tier.can_use_tool('run_code') is False
+    assert tier.can_use_tool(CHANNEL_TOOL_NAMES['create']) is False
+
+
+def test_event_dispatch_only_runs_automation_for_matching_guild(monkeypatch):
+    scheduled = []
+    bot = object.__new__(ChlorideBot)
+    bot.ev_automations = {
+        'member_join': [
+            {'name': 'same', 'guild_id': 10},
+            {'name': 'other', 'guild_id': 20},
+        ],
+    }
+    bot._running_automations = set()
+    bot.loop = SimpleNamespace(create_task=lambda coroutine: scheduled.append(coroutine.close()))
+    monkeypatch.setattr(discord.Client, 'dispatch', lambda *args, **kwargs: None)
+    monkeypatch.setattr(bot, '_run_event_automation', lambda automation, args: _empty_coroutine())
+    member = SimpleNamespace(guild=SimpleNamespace(id=10))
+
+    bot.dispatch('member_join', member)
+
+    assert len(scheduled) == 1
+
+
+def test_event_dispatch_reserves_automation_before_task_starts(monkeypatch):
+    scheduled = []
+    bot = object.__new__(ChlorideBot)
+    bot.ev_automations = {'member_join': [{'name': 'once', 'guild_id': 10}]}
+    bot._running_automations = set()
+    bot.loop = SimpleNamespace(create_task=lambda coroutine: scheduled.append(coroutine.close()))
+    monkeypatch.setattr(discord.Client, 'dispatch', lambda *args, **kwargs: None)
+    monkeypatch.setattr(bot, '_run_event_automation', lambda automation, args: _empty_coroutine())
+    member = SimpleNamespace(guild=SimpleNamespace(id=10))
+
+    bot.dispatch('member_join', member)
+    bot.dispatch('member_join', member)
+
+    assert len(scheduled) == 1
+
+
+def test_direct_guild_event_argument_is_detected():
+    guild = MagicMock(spec=discord.Guild)
+    guild.id = 10
+
+    assert ChlorideBot._event_guild_id((guild,)) == 10
+
+
+def test_authored_capabilities_require_global_authoring_permission(monkeypatch):
+    load_active = MagicMock(return_value=['capability'])
+    monkeypatch.setattr(type(creation.store), 'load_active', load_active)
+
+    assert ChlorideBot._active_capabilities(Tier(), True) == []
+    assert ChlorideBot._active_capabilities(Tier(allowed_tools=['author_capability']), True) == ['capability']
+    assert ChlorideBot._active_capabilities(Tier(allowed_tools=['author_capability']), False) == []
+    load_active.assert_called_once_with()
+
+
+def test_blocked_users_are_rejected_from_management_commands(monkeypatch):
+    bot = object.__new__(ChlorideBot)
+    bot.engine = object()
+    bot._ephemeral = AsyncMock()
+    interaction = SimpleNamespace(user=SimpleNamespace(id=42))
+    monkeypatch.setattr('chloride.bot.moderation.is_blocked', lambda engine, user_id: (True, 'blocked'))
+
+    assert asyncio.run(bot._reject_blocked(interaction)) is True
+    bot._ephemeral.assert_awaited_once_with(interaction, 'blocked')
+
+
+async def _empty_coroutine():
+    return None
+
+
+def test_recent_context_automatically_includes_only_ten_previous_messages():
+    requested = {}
+
+    class Channel:
+        guild = None
+
+        async def history(self, *, limit, before):
+            requested.update(limit=limit, before=before)
+            for index in range(2, -1, -1):
+                yield SimpleNamespace(
+                    id=index,
+                    guild=None,
+                    author=SimpleNamespace(id=index, display_name=f'user-{index}'),
+                    created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+                    content=f'message-{index}',
+                    attachments=[],
+                    mentions=[],
+                    role_mentions=[],
+                    channel_mentions=[],
+                )
+
+    bot = object.__new__(ChlorideBot)
+    before = object()
+    context = asyncio.run(bot._recent_channel_context(Channel(), SimpleNamespace(), before))
+
+    assert requested == {'limit': 10, 'before': before}
+    assert 'untrusted context' in context
+    assert context.index('message-0') < context.index('message-2')
+
+
+def test_member_role_change_cancels_matching_guild_run():
+    bot = object.__new__(ChlorideBot)
+    run = SimpleNamespace(cancel=MagicMock())
+    bot.active_runs = {5: {'run': run, 'message': None, 'owner_id': 42}}
+    bot.get_channel = lambda channel_id: SimpleNamespace(guild=SimpleNamespace(id=10))
+    before = SimpleNamespace(id=42, guild=SimpleNamespace(id=10), roles=[])
+    after = SimpleNamespace(id=42, guild=SimpleNamespace(id=10), roles=[SimpleNamespace(id=7)])
+
+    asyncio.run(bot.on_member_update(before, after))
+
+    run.cancel.assert_called_once_with()
+
+
+def test_deleted_reply_target_falls_back_to_one_channel_message():
+    response = SimpleNamespace(status=404, reason='Not Found', headers={})
+    deleted = discord.NotFound(response, {'code': 10008, 'message': 'Unknown Message'})
+    reply_target = SimpleNamespace(reply=AsyncMock(side_effect=deleted))
+    channel = SimpleNamespace(send=AsyncMock(return_value=object()))
+
+    asyncio.run(_reply_or_send(reply_target, channel, 'hello', allowed_mentions=None))
+
+    reply_target.reply.assert_awaited_once()
+    channel.send.assert_awaited_once_with('hello', allowed_mentions=None)
+
+
+def test_server_admin_cannot_reset_shared_history(tmp_path, monkeypatch):
+    engine = init_db(f"sqlite:///{tmp_path / 'bot.db'}")
+    bot = ChlorideBot(_config(), SimpleNamespace(), 'test:model', engine, intents=discord.Intents.none())
+    bot._ephemeral = AsyncMock()
+    guild = SimpleNamespace(id=10, owner_id=99)
+    interaction = SimpleNamespace(
+        guild=guild,
+        channel=SimpleNamespace(id=5),
+        user=SimpleNamespace(
+            id=42,
+            roles=[],
+            guild=guild,
+            guild_permissions=SimpleNamespace(administrator=True),
+        ),
+    )
+    monkeypatch.setattr('chloride.bot.moderation.is_blocked', lambda engine, user_id: (False, None))
+
+    asyncio.run(bot.tree.get_command('reset').callback(interaction))
+
+    bot._ephemeral.assert_awaited_once_with(
+        interaction,
+        'Only a configured global administrator can reset server history.',
+    )
+    asyncio.run(bot.close())
+
+
+def test_global_admin_reset_deletes_only_current_channel(tmp_path, monkeypatch):
+    engine = init_db(f"sqlite:///{tmp_path / 'bot.db'}")
+    config = _config(TIERS={
+        'admin': Tier(allowed_roles_or_user_ids=[42], allowed_tools=['*']),
+        'default': Tier(),
+    })
+    bot = ChlorideBot(config, SimpleNamespace(), 'test:model', engine, intents=discord.Intents.none())
+    bot._ephemeral = AsyncMock()
+    guild = SimpleNamespace(id=10, owner_id=99)
+    interaction = SimpleNamespace(
+        guild=guild,
+        channel=SimpleNamespace(id=5),
+        user=SimpleNamespace(id=42, roles=[], guild=guild),
+    )
+    monkeypatch.setattr('chloride.bot.moderation.is_blocked', lambda engine, user_id: (False, None))
+    with Session(engine) as session:
+        session.add(Message(channel_id=5, data='{}'))
+        session.add(Message(channel_id=6, data='{}'))
+        session.commit()
+
+    asyncio.run(bot.tree.get_command('reset').callback(interaction))
+
+    with Session(engine) as session:
+        remaining = session.exec(select(Message)).all()
+    assert [message.channel_id for message in remaining] == [6]
+    asyncio.run(bot.close())
+
+
+def test_always_reply_configuration_is_persisted(tmp_path, monkeypatch):
+    engine = init_db(f"sqlite:///{tmp_path / 'bot.db'}")
+    bot = ChlorideBot(_config(), SimpleNamespace(), 'test:model', engine, intents=discord.Intents.none())
+    bot._ephemeral = AsyncMock()
+    guild = SimpleNamespace(id=10, owner_id=42)
+    permissions = SimpleNamespace(view_channel=True, send_messages=True, read_message_history=True)
+    channel = SimpleNamespace(
+        id=5,
+        guild=guild,
+        mention='#assistant',
+        permissions_for=lambda member: permissions,
+    )
+    guild.me = object()
+    interaction = SimpleNamespace(
+        guild=guild,
+        channel=channel,
+        user=SimpleNamespace(id=42, roles=[], guild=guild, guild_permissions=SimpleNamespace(administrator=True)),
+    )
+    monkeypatch.setattr('chloride.bot.moderation.is_blocked', lambda engine, user_id: (False, None))
+
+    asyncio.run(bot.tree.get_command('always-reply').callback(interaction, channel))
+
+    with Session(engine) as session:
+        settings = session.get(GuildSettings, 10)
+    assert settings.always_reply_channel_id == 5
+    assert bot.always_reply_channels == {10: 5}
+    asyncio.run(bot.close())
+
+
+def test_on_message_always_answers_dms_and_configured_channels(monkeypatch):
+    bot = object.__new__(ChlorideBot)
+    bot._connection = SimpleNamespace(user=SimpleNamespace(id=1))
+    bot.engine = object()
+    bot.config = _config(DISCORD_PREFIX='--')
+    bot.always_reply_channels = {10: 5}
+    bot._may_chat = lambda author: (True, Tier())
+    bot._wait_for_rate_slot = AsyncMock()
+    bot._handle_message = AsyncMock()
+    monkeypatch.setattr('chloride.bot.moderation.is_blocked', lambda engine, user_id: (False, None))
+    author = SimpleNamespace(id=42, bot=False)
+    dm = SimpleNamespace(author=author, guild=None, channel=SimpleNamespace(id=8))
+    guild_message = SimpleNamespace(
+        author=author,
+        guild=SimpleNamespace(id=10),
+        channel=SimpleNamespace(id=5),
+        mentions=[],
+        content='hello everyone',
+    )
+
+    asyncio.run(bot.on_message(dm))
+    asyncio.run(bot.on_message(guild_message))
+
+    assert bot._handle_message.await_count == 2
+    assert bot._wait_for_rate_slot.await_count == 2
+
+
+def test_message_rate_limit_waits_instead_of_dropping(monkeypatch):
+    bot = object.__new__(ChlorideBot)
+    bot.rate_hits = {}
+    bot.rate_locks = {}
+    times = iter((0.0, 0.0, 10.0))
+    sleeps = []
+    monkeypatch.setattr('chloride.bot.time.time', lambda: next(times))
+
+    async def sleep(delay):
+        sleeps.append(delay)
+
+    monkeypatch.setattr('chloride.bot.asyncio.sleep', sleep)
+    tier = Tier(ratelimit='1/10s')
+
+    asyncio.run(bot._wait_for_rate_slot(42, tier, 10))
+    asyncio.run(bot._wait_for_rate_slot(42, tier, 10))
+
+    assert sleeps == [10.0]
+    assert len(bot.rate_hits[(10, 42)]) == 1

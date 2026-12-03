@@ -7,9 +7,11 @@ logger = logging.getLogger(__name__)
 
 TOOL_GROUPS = {
     'web':            ['duckduckgo_search', 'web_fetch'],
-    'media':          ['analyse_file'],
-    'discord':        ['get_user_info', 'conversation_catchup'],
-    'discord:admin':  ['search_discord', 'write_memory', 'delete_memory'], # this is in the `discord:admin` group as search_discord can access even hidden/private/admin channels which we don't always want to expose
+    'media':          ['analyse_file', 'generate_image', 'edit_image'],
+    'discord':        ['get_user_info', 'search_discord'],
+    'discord:admin':  [],
+    'discord:channels': ['list_guild_channels', 'create_guild_channel', 'edit_guild_channel', 'delete_guild_channel'],
+    'reminders':      ['add_reminder', 'list_reminders', 'edit_reminder', 'remove_reminder'],
     'planning':       ['write_plan', 'read_plan', 'add_task', 'update_task_status', 'update_task_statuses', 'remove_task', 'add_subtask', 'set_dependency', 'get_available_tasks', 'delegate_task'],
     'coder':          [
                         'read_file', 'write_file', 'edit_file', 'list_directory', 'search_files', 'find_files', 'create_directory', 'file_info', 'attach_file', # filesystem # attach file is here as it provides arbitrary file read (constrained to /workspace, but still file read of sensitive e.g. config.yaml)
@@ -18,7 +20,7 @@ TOOL_GROUPS = {
                         'author_capability', 'list_authored_capabilities', 'disable_authored_capability', 'read_pyai_docs', # capability writing
                         'set_automation', 'cancel_automation', 'list_automations', # automations
                       ],
-    'memory':         ['read_memory', 'search_memory'],
+    'memory:admin':   ['read_memory', 'search_memory', 'write_memory', 'delete_memory'],
     'moderation':     ['timeout_user', 'ban_user', 'unban_user', 'cancel_timeout'],
 }
 
@@ -62,7 +64,7 @@ class Tier(BaseModel):
     allowed_tools: List[str] = Field(default_factory=list)
     allow_chat: bool = True
     allow_ping_everyone: bool = False
-    ratelimit: Optional[str] = '6/m'
+    ratelimit: Optional[str] = None
 
     def can_use_tool(self, tool_name: str) -> bool:
         if tool_name in ('read_tool_result',): return True # always allowed
@@ -102,6 +104,10 @@ class Config(BaseModel):
     AI_ANTHROPIC_COMPATIBLE_BASE_URL: Optional[str] = None
     AI_EXTRA_CONTEXT_PATH: str = 'config.md.j2'
     AI_EXTRA_CONFIG: dict[str, Any] = Field(default_factory=dict)
+
+    IMAGE_GENERATION_BASE_URL: Optional[str] = None
+    IMAGE_GENERATION_API_KEY: Optional[str] = None
+    IMAGE_GENERATION_MODEL: str = 'gpt-image-1'
 
     DB_PATH: str = 'sqlite:///memory.db'
 

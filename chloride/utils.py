@@ -45,44 +45,104 @@ def extract_large_codeblocks(text: str, size: int = 2000):
     return _CODEBLOCK.sub(repl, text), files
 
 
-def _split_long_line(text: str, size: int) -> list[str]:
-    out = []
+_MARKDOWN_DELIMITERS = ('**', '__', '~~', '||', '*', '_')
 
-    while len(text) > size:
-        cut = text.rfind(' ', 1, size)
-        if cut == -1:
-            out.append(text[:size])
-            text = text[size:]
-        else:
-            out.append(text[:cut])
-            text = text[cut + 1:]
 
-    if text: out.append(text)
+def _markdown_token(text: str, index: int, stack: list[str]) -> tuple[int, list[str]]:
+    state = stack.copy()
 
-    return out
+    if text[index] == '\\' and index + 1 < len(text):
+        return index + 2, state
+
+    if state and state[-1] == '```':
+        if text.startswith('```', index):
+            state.pop()
+            return index + 3, state
+        return index + 1, state
+
+    if text.startswith('```', index):
+        state.append('```')
+        return index + 3, state
+
+    if state and state[-1] == '`':
+        if text[index] == '`':
+            state.pop()
+        return index + 1, state
+
+    if text[index] == '`':
+        state.append('`')
+        return index + 1, state
+
+    marker = next(
+        (candidate for candidate in _MARKDOWN_DELIMITERS
+         if state and state[-1] == candidate and text.startswith(candidate, index)),
+        None,
+    )
+    if marker is None:
+        marker = next(
+            (candidate for candidate in _MARKDOWN_DELIMITERS if text.startswith(candidate, index)),
+            None,
+        )
+
+    if marker is None:
+        return index + 1, state
+
+    previous = text[index - 1] if index else ''
+    following_index = index + len(marker)
+    following = text[following_index] if following_index < len(text) else ''
+    if state and state[-1] == marker and previous and not previous.isspace():
+        state.pop()
+    elif following and not following.isspace():
+        state.append(marker)
+
+    return following_index, state
+
+
+def _markdown_reopening(stack: list[str]) -> str:
+    return ''.join('```\n' if marker == '```' else marker for marker in stack)
+
+
+def _markdown_closing(stack: list[str]) -> str:
+    return ''.join('\n```' if marker == '```' else marker for marker in reversed(stack))
+
 
 def chunk_string(s: str, size: int = 2000) -> list[str]:
-    if len(s) <= size: return [s]
+    if size <= 0:
+        raise ValueError('size must be positive')
+    if len(s) <= size:
+        return [s]
 
     chunks: list[str] = []
-    current = ""
+    stack: list[str] = []
+    start = 0
 
-    for line in s.splitlines(keepends=True):
-        if len(line) > size:
-            if current:
-                chunks.append(current)
-                current = ""
-            chunks.extend(_split_long_line(line, size))
-            continue
+    while start < len(s):
+        reopening = _markdown_reopening(stack)
+        if len(reopening) + len(s) - start <= size:
+            chunks.append(reopening + s[start:])
+            break
 
-        if len(current) + len(line) > size:
-            chunks.append(current)
-            current = line
-        else:
-            current += line
+        index = start
+        state = stack.copy()
+        split_at = start
+        split_state = state
 
-    if current:
-        chunks.append(current)
+        while index < len(s):
+            next_index, next_state = _markdown_token(s, index, state)
+            closing = _markdown_closing(next_state)
+            if len(reopening) + next_index - start + len(closing) > size:
+                break
+            split_at = next_index
+            split_state = next_state
+            index, state = next_index, next_state
+
+        if split_at == start:
+            raise ValueError('size is too small to preserve open Markdown delimiters')
+
+        closing = _markdown_closing(split_state)
+        chunks.append(reopening + s[start:split_at] + closing)
+        start = split_at
+        stack = split_state
 
     return chunks
 
@@ -102,7 +162,8 @@ def sanitize_role_mentions(text: str, guild, channel, member, allow_everyone: bo
     except Exception:
         can_mention_any = False
 
-    allowed_roles = []
+    # Discord rejects AllowedMentions that list the same role twice.
+    allowed_roles = {}
 
     def repl(match):
         rid = int(match.group(1))
@@ -116,11 +177,11 @@ def sanitize_role_mentions(text: str, guild, channel, member, allow_everyone: bo
             return 'everyone'
 
         if role.mentionable or can_mention_any:
-            allowed_roles.append(role)
+            allowed_roles[rid] = role
             return match.group(0)
         return '@' + role.name
 
-    return _ROLE_MENTION_RE.sub(repl, text), allowed_roles
+    return _ROLE_MENTION_RE.sub(repl, text), list(allowed_roles.values())
 
 
 def indent(text, spaces):

@@ -24,31 +24,51 @@ REMINDERS_DB = 'sqlite:////workspace/reminders.db'
 _bot: 'ChlorideBot' = None
 
 async def fire_automation(name: str, bot: 'ChlorideBot', action: Literal['code', 'prompt'], payload: str, channel_id: Optional[int], author_id: int, guild_id: Optional[int], event_args: tuple):
-    if moderation.is_blocked(bot.engine, author_id)[0]: return
+    if moderation.is_blocked(bot.engine, author_id)[0]:
+        logger.warning("Automation skipped because owner is blocked automation=%s owner=%s", name, author_id)
+        return
 
-    channel = bot.get_channel(channel_id) if channel_id else None
-    guild   = bot.get_guild(guild_id) if guild_id else None
-    member  = guild.get_member(author_id) if guild else bot.get_user(author_id)
-    if member is None and guild is None:
+    channel = bot.get_channel(channel_id) if channel_id is not None else None
+    if guild_id is not None:
+        guild = bot.get_guild(guild_id)
+        if guild is None: return
+        if channel_id is not None and (channel is None or getattr(getattr(channel, 'guild', None), 'id', None) != guild.id): return
+        member = guild.get_member(author_id)
+        if member is None: return
+    else:
+        member = bot.get_user(author_id)
+    if member is None:
         try:
             member = await bot.fetch_user(author_id)
         except Exception:
-            member = None
+            return
 
     match action:
         case 'prompt':
             if not (channel and member): return
+            permissions = channel.permissions_for(member) if guild_id is not None else None
+            if permissions is not None:
+                can_send = permissions.send_messages_in_threads if isinstance(channel, discord.Thread) else permissions.send_messages
+                if not permissions.view_channel or not can_send:
+                    return
 
             allowed, tier = bot._may_chat(member)
-            if not allowed: return
+            if not allowed or not (tier.can_use_tool('set_automation') or tier.can_use_tool('add_reminder')): return
 
             label = 'Scheduled task' if event_args is None else 'Event automation'
             await bot._respond_in_channel(
                 channel,
                 [f"{label} (set by {member.name}): {payload}"],
                 tier = tier, author = member, message = None, footer = False,
+                allow_capabilities=False,
+                include_recent_context=False,
+                include_saved_history=False,
             )
+            logger.info("Prompt automation completed automation=%s owner=%s guild=%s channel=%s", name, author_id, guild_id, channel_id)
         case 'code':
+            tier = bot.config.resolve_tier(member.id, bot._role_ids(member))
+            if not (tier.can_use_tool('set_automation') and tier.can_use_tool('run_code')): return
+
             code = payload
             try:
                 p = Path(payload)
@@ -107,6 +127,7 @@ class Scheduler:
             _fire, args = [ name, action, payload, channel_id, author_id, guild_id ], id=name,
             trigger=trigger, misfire_grace_time=3600, coalesce=True,
         )
+        logger.info("Scheduled automation created automation=%s owner=%s guild=%s channel=%s action=%s", name, author_id, guild_id, channel_id, action)
         return job.id
 
     def cancel(self, reminder_id: str, author_id: Optional[int] = None) -> bool:
@@ -115,9 +136,24 @@ class Scheduler:
             if job is None or (author_id is not None and job.args[4] != author_id):
                 return False
             self.scheduler.remove_job(reminder_id)
+            logger.info("Scheduled automation removed automation=%s actor=%s", reminder_id, author_id)
             return True
         except JobLookupError:
             return False
+
+    def edit(self, reminder_id: str, author_id: int, *, payload: Optional[str] = None, at: Optional[datetime] = None) -> bool:
+        job = self.scheduler.get_job(reminder_id)
+        if job is None or job.args[1] != 'prompt' or job.args[4] != author_id:
+            return False
+
+        if at is not None:
+            self.scheduler.reschedule_job(reminder_id, trigger=DateTrigger(run_date=at))
+        if payload is not None:
+            args = list(job.args)
+            args[2] = payload
+            self.scheduler.modify_job(reminder_id, args=args)
+        logger.info("Reminder edited reminder=%s actor=%s", reminder_id, author_id)
+        return True
 
     def list_all(self, author_id: Optional[int] = None) -> list[dict]:
         jobs: list[Job] = [
