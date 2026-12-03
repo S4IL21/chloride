@@ -1,7 +1,10 @@
 import pydantic_ai
 import pydantic_core
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import PrepareTools, Thinking, WebSearch, WebFetch, Hooks
+from pydantic_ai.capabilities import PrepareTools, Thinking, WebSearch, WebFetch, Hooks, LocalWorkspace, NativeTool
+from pydantic_ai.native_tools import WebSearchTool, WebFetchTool
+from pydantic_ai.models.test import TestModel
+from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai_harness import Coder, ToolGuardrail, GuardrailResult, TieredCompaction, ClearToolResults, SummarizingCompaction, ClampOversizedMessages, ReportContextUsage, DeduplicateFileReads, PromptInjectionDefender, CapabilityCreation, PydanticAIDocs
 from pydantic_ai_harness.guardrails import ToolCallInfo
 from pydantic_ai_harness.compaction import ContextUsageEvent
@@ -28,6 +31,7 @@ import httpcore
 import ipaddress
 import logging
 import json
+import os
 import re
 import time
 from urllib.parse import urljoin, urlparse
@@ -238,6 +242,23 @@ async def send_text_updates(ctx: RunContext[Deps], *, request_context, response)
 
     return response
 
+@hooks.on.tool_execute_error
+async def tool_error_to_result(ctx: RunContext[Deps], *, call: ToolCallPart, tool_def: ToolDefinition, args, error: Exception):
+    logger.warning("Tool %s raised %s: %s", call.tool_name, type(error).__name__, error, exc_info=error)
+    return f"Tool `{call.tool_name}` failed with {type(error).__name__}: {error}\n\nTry a different approach, or use different arguments."
+
+def _native_tool(tool_cls: type[WebSearchTool] | type[WebFetchTool], permission: str) -> NativeTool[Deps]:
+    def build(ctx: RunContext[Deps]):
+        if isinstance(ctx.model, TestModel):
+            return None # TestModel raises errors when native tools are given to it
+        if tool_cls is WebSearchTool and isinstance(ctx.model, OpenAIChatModel) and not ctx.model.profile.get('openai_chat_supports_web_search', False):
+            return None # /chat/completions raises error instead of silently ignoring, even when marked as optional
+        tier = ctx.deps.tier
+        if tier is not None and not tier.can_use_tool(permission):
+            return None
+        return tool_cls(optional=True) # optional, so models that can't use it, don't.
+    return NativeTool(build)
+
 def _fk(call: ToolCallPart) -> str | None:
     if call.tool_name != 'read_file':
         return None
@@ -274,11 +295,18 @@ agent = Agent(
             on_detection = log_injection,
         ),
         Thinking(),
-        WebSearch(local='duckduckgo'),
-        WebFetch(local=True),
+        WebSearch(native=False, local='duckduckgo'),
+        _native_tool(WebSearchTool, 'native_web_search'),
+        WebFetch(native=False, local=True),
+        _native_tool(WebFetchTool, 'native_web_fetch'),
         PydanticAIDocs(),
         creation,
-        Coder(workspace='/workspace'),
+        # LocalWorkspace is POSIX-only. The bot runs in Linux Docker; importing
+        # the agent on Windows must not fail just because that workspace cannot
+        # be constructed here. File tools stay rooted at /workspace;
+        # unrestricted_filesystem would expose the whole host filesystem.
+        *([LocalWorkspace('/workspace')] if os.name == 'posix' else []),
+        Coder(),
         hooks,
     ],
     retries = 100,
@@ -984,7 +1012,7 @@ async def run_shell(ctx: RunContext[Deps], command: str, timeout: int = 10) -> s
 
     Use this to install Python packages, navigate the filesystem, or download files.
 
-    Prefer using the `run_command` tool over this, but you can use this as a fallback if the `run_command` tool decides to restrict your command for whatever reason.
+    Prefer using the `shell` tool over this, but you can use this as a fallback if the `shell` tool decides to restrict your command for whatever reason.
     """
     logger.debug("Agent attempted shell command: %s", command)
 

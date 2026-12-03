@@ -21,7 +21,7 @@ from .history import Message, adapter, Automation, GuildSettings, visible_histor
 logger = logging.getLogger(__name__)
 
 CONTEXT_MENU_SAFE_TOOLS = (
-    'duckduckgo_search', 'web_fetch',
+    'duckduckgo_search', 'web_fetch', 'native_web_search', 'native_web_fetch',
 )
 CHANNEL_TOOL_NAMES = {
     'list': 'list_guild_channels',

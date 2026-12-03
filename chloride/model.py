@@ -1,11 +1,37 @@
 import os
 import logging
+import tomllib
+from pathlib import Path
 
+import httpx2
 from pydantic_ai.models import Model
 
 from .config import Config
 
 logger = logging.getLogger(__name__)
+
+
+def _chloride_version() -> str:
+    try:
+        pyproject = Path(__file__).resolve().parent.parent / 'pyproject.toml'
+        return tomllib.loads(pyproject.read_text(encoding='utf-8'))['project']['version']
+    except Exception:
+        try:
+            from importlib.metadata import version
+            return version('chloride')
+        except Exception:
+            return 'unknown'
+
+UA = f"chloride/{_chloride_version()}"
+
+async def _set_ua(request: httpx2.Request):
+    request.headers['user-agent'] = UA
+
+def _http_client() -> httpx2.AsyncClient:
+    return httpx2.AsyncClient(
+        timeout = httpx2.Timeout(600.0, connect=15.0), # allow 600 seconds for a model (thinking, etc.) + 15s TTFT
+        event_hooks = {'request': [_set_ua]},
+    )
 
 
 def build_model(config: Config) -> Model | str:
@@ -21,6 +47,7 @@ def build_model(config: Config) -> Model | str:
             provider = OpenAIProvider(
                 base_url = config.AI_OPENAI_RESPONSES_COMPATIBLE_BASE_URL,
                 api_key  = config.AI_API_KEY or os.getenv('AI_API_KEY') or os.getenv('OPENAI_API_KEY') or 'X', # some APIs are keyless
+                http_client = _http_client(),
             ),
             settings = config.AI_EXTRA_CONFIG,
         )
@@ -30,6 +57,7 @@ def build_model(config: Config) -> Model | str:
             provider = OpenAIProvider(
                 base_url = config.AI_OPENAI_COMPATIBLE_BASE_URL,
                 api_key  = config.AI_API_KEY or os.getenv('AI_API_KEY') or os.getenv('OPENAI_API_KEY') or 'X', # some APIs are keyless
+                http_client = _http_client(),
             ),
             settings = config.AI_EXTRA_CONFIG,
         )
@@ -39,6 +67,7 @@ def build_model(config: Config) -> Model | str:
             provider = AnthropicProvider(
                 base_url = config.AI_ANTHROPIC_COMPATIBLE_BASE_URL,
                 api_key  = config.AI_API_KEY or os.getenv('AI_API_KEY') or os.getenv('ANTHROPIC_API_KEY') or 'X',
+                http_client = _http_client(),
             ),
             settings = config.AI_EXTRA_CONFIG,
         )
