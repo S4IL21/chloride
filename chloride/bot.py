@@ -1213,7 +1213,10 @@ class ChlorideBot(discord.Client):
                 type(error).__name__,
                 exc_info=(type(error), error, error.__traceback__),
             )
-            await self._ephemeral(interaction, "The command could not be completed.")
+            # Show actual error to user
+            original = getattr(error, 'original', error)
+            error_msg = str(original) or type(original).__name__
+            await self._ephemeral(interaction, f"Error: {error_msg}")
 
     async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel):
         """Remove deleted channels from always-reply list."""
@@ -1973,12 +1976,14 @@ class ChlorideBot(discord.Client):
                 if deps and deps.status_message:
                     try: await deps.status_message.delete()
                     except: pass
-                response = "## Error\n\nThe upstream service could not complete this request. Please try again later."
+                error_msg = str(e) or type(e).__name__
+                response = f"## Error\n\nUpstream error: {error_msg}"
                 logger.error("Upstream API request failed", exc_info=e)
             
             except Exception as e:
                 result = None
-                response = "## Error\n\nThe request could not be completed. Please try again later."
+                error_msg = str(e) or type(e).__name__
+                response = f"## Error\n\n{error_msg}"
                 logger.error("Agent request failed", exc_info=e)
             finally:
                 info = extra_logs.copy() if extra_logs else []
@@ -2046,8 +2051,11 @@ class ChlorideBot(discord.Client):
                 except Exception: ...
 
     async def on_error(self, event_method: str, /, *args, **kwargs):
+        import sys
+        exc_type, exc_value, _ = sys.exc_info()
         logger.exception("Unhandled Discord event error in %s", event_method)
-        response = "The request could not be completed. Please try again later."
+        error_msg = str(exc_value) if exc_value else (exc_type.__name__ if exc_type else "Unknown error")
+        response = f"Error: {error_msg}"
 
         if event_method == 'on_message' and args:
             message: discord.Message = args[0]
