@@ -6,22 +6,22 @@ import yaml, logging, re
 logger = logging.getLogger(__name__)
 
 TOOL_GROUPS = {
-    'web':            ['duckduckgo_search', 'web_fetch', 'native_web_search', 'native_web_fetch'],
+    'web':            ['duckduckgo_search', 'web_fetch', 'native_web_search', 'native_web_fetch', 'browse_page', 'browse_screenshot', 'browse_click'],
     'media':          ['analyse_file', 'generate_image', 'edit_image'],
     'discord':        ['get_user_info', 'search_discord'],
     'discord:admin':  [],
     'discord:channels': ['list_guild_channels', 'create_guild_channel', 'edit_guild_channel', 'delete_guild_channel'],
     'reminders':      ['add_reminder', 'list_reminders', 'edit_reminder', 'remove_reminder'],
     'planning':       ['write_plan', 'read_plan', 'add_task', 'update_task_status', 'update_task_statuses', 'remove_task', 'add_subtask', 'set_dependency', 'get_available_tasks', 'delegate_task'],
-    'coder':          [
-                        'read_file', 'write_file', 'edit_file', 'list_files', 'grep', 'attach_file', # filesystem # attach file is here as it provides arbitrary file read (constrained to /workspace, but still file read of sensitive e.g. config.yaml)
+    'bot_admin':      [
+                        'read_file', 'write_file', 'edit_file', 'list_files', 'grep', 'attach_file', # filesystem
                         'shell', 'run_shell', 'run_code', 'trigger_reboot', # code execution
                         'create_service', 'list_services', 'service_status', 'stop_service', 'restart_service', 'remove_service', # services
                         'author_capability', 'list_authored_capabilities', 'disable_authored_capability', 'read_pyai_docs', # capability writing
                         'set_automation', 'cancel_automation', 'list_automations', # automations
+                        'timeout_user', 'ban_user', 'unban_user', 'cancel_timeout', # moderation (bot-level bans, not Discord bans)
                       ],
     'memory:admin':   ['read_memory', 'search_memory', 'write_memory', 'delete_memory'],
-    'moderation':     ['timeout_user', 'ban_user', 'unban_user', 'cancel_timeout'],
 }
 
 _UNITS = {
@@ -94,8 +94,15 @@ class Config(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
     DISCORD_TOKEN: Optional[str] = None
-    DISCORD_PREFIX: str = '-- '
+    DISCORD_PREFIX: str | List[str] = '-- '
     TIERS: Optional[Dict[str, Tier]] = None
+
+    @property
+    def prefixes(self) -> tuple[str, ...]:
+        """Return prefixes as a tuple for use with str.startswith()."""
+        if isinstance(self.DISCORD_PREFIX, list):
+            return tuple(self.DISCORD_PREFIX)
+        return (self.DISCORD_PREFIX,)
 
     AI_MODEL_NAME: str
     AI_API_KEY: Optional[str] = None

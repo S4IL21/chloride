@@ -406,6 +406,7 @@ async def delete_memory(ctx: RunContext[Deps], text: str) -> str:
 
 _GUILD_CTX_CACHE: dict[int, tuple[float, str]] = {} # guild_id -> (time, context)
 _GUILD_CTX_TTL = 60.0 # cache bust after 60 secs
+_GUILD_CTX_MAX_SIZE = 1000 # max number of guilds to cache
 _MAX_EMOJIS = 200
 _MAX_ROLES = 200
 _MAX_CHANNELS = 200
@@ -414,6 +415,12 @@ def _guild_static_context(guild: discord.Guild) -> str:
     hit = _GUILD_CTX_CACHE.get(guild.id)
     if hit and time.monotonic() - hit[0] < _GUILD_CTX_TTL:
         return hit[1]
+
+    # Evict oldest entries if cache is full
+    if len(_GUILD_CTX_CACHE) >= _GUILD_CTX_MAX_SIZE:
+        oldest = sorted(_GUILD_CTX_CACHE.items(), key=lambda x: x[1][0])[:len(_GUILD_CTX_CACHE) - _GUILD_CTX_MAX_SIZE + 1]
+        for guild_id, _ in oldest:
+            del _GUILD_CTX_CACHE[guild_id]
 
     lines: list[str] = []
 
@@ -1194,7 +1201,7 @@ async def analyse_file(ctx: RunContext[Deps], url: str, file_type: FileType, que
     Supported file types are dependent on the model, so some models may not support every single input type.
     However, here are all the possible accepted types:
 
-    - image
+    - image (PNG, JPEG, WebP, GIF - including animated GIFs)
     - audio
     - video
     - document (pdf, docs, etc.)
@@ -1614,14 +1621,14 @@ async def edit_image(
     prompt: str,
     size: Literal['1024x1024', '1536x1024', '1024x1536'] = '1024x1024',
 ) -> str:
-    """Edit the first PNG, JPEG, or WebP image attached to the invoking message."""
+    """Edit the first image (PNG, JPEG, WebP, or GIF) attached to the invoking message."""
     message = ctx.deps.message
     attachment = next(
         (item for item in getattr(message, 'attachments', []) if (item.content_type or '').startswith('image/')),
         None,
     )
     if attachment is None:
-        return "Attach a PNG, JPEG, or WebP image to the message you want me to edit."
+        return "Attach an image (PNG, JPEG, WebP, or GIF) to the message you want me to edit."
     if attachment.size > integrations.MAX_IMAGE_BYTES:
         return f"The input image exceeds the {integrations.MAX_IMAGE_BYTES // (1024 * 1024)} MiB limit."
     if len(ctx.deps.attached_files) + len(ctx.deps.generated_files) >= ATTACHMENT_MAX_COUNT:
@@ -1637,6 +1644,92 @@ async def edit_image(
 
     ctx.deps.generated_files.append((f'edited.{extension}', data))
     return "Image edited and attached."
+
+
+# Browser tools
+@agent.tool()
+async def browse_page(
+    ctx: RunContext[Deps],
+    url: str,
+    wait_for: Optional[str] = None,
+) -> str:
+    """
+    Browse to a webpage and extract its text content using a real browser.
+    
+    This tool uses a headless browser to load the page, including JavaScript-rendered content.
+    Use this when you need to access content that requires JavaScript or when simple HTTP fetching fails.
+    
+    Args:
+        url: The URL to browse to (e.g., "https://example.com" or "example.com")
+        wait_for: Optional CSS selector to wait for before extracting content (e.g., "#main-content")
+    
+    Returns:
+        The page title and extracted text content.
+    """
+    try:
+        result = await integrations.browser_get_page(url, extract_text=True, wait_for=wait_for)
+        if result['success']:
+            return f"**{result['title']}**\nURL: {result['url']}\n\n{result['content']}"
+        else:
+            return f"Failed to load page: {result['content']}"
+    except ValueError as e:
+        return str(e)
+
+
+@agent.tool()
+async def browse_screenshot(
+    ctx: RunContext[Deps],
+    url: str,
+    full_page: bool = False,
+) -> str:
+    """
+    Take a screenshot of a webpage and attach it to the response.
+    
+    Args:
+        url: The URL to screenshot
+        full_page: If True, capture the full scrollable page; if False, capture only the visible viewport
+    
+    Returns:
+        Confirmation that the screenshot was taken and attached.
+    """
+    if len(ctx.deps.attached_files) + len(ctx.deps.generated_files) >= ATTACHMENT_MAX_COUNT:
+        return f"Attachment limit ({ATTACHMENT_MAX_COUNT}) reached."
+    
+    try:
+        data, extension = await integrations.browser_screenshot(url, full_page=full_page)
+        ctx.deps.generated_files.append((f'screenshot.{extension}', data))
+        return f"Screenshot of {url} taken and attached."
+    except ValueError as e:
+        return str(e)
+
+
+@agent.tool()
+async def browse_click(
+    ctx: RunContext[Deps],
+    url: str,
+    selector: str,
+) -> str:
+    """
+    Browse to a webpage, click an element, and extract the resulting page content.
+    
+    Use this when you need to interact with a page (e.g., click a button, expand content, navigate).
+    
+    Args:
+        url: The URL to browse to
+        selector: CSS selector of the element to click (e.g., "button.submit", "#load-more", "a.next-page")
+    
+    Returns:
+        The resulting page title and content after clicking.
+    """
+    try:
+        result = await integrations.browser_click_and_get(url, selector, extract_text=True)
+        if result['success']:
+            return f"**{result['title']}**\nURL: {result['url']}\n\n{result['content']}"
+        else:
+            return f"Failed: {result['content']}"
+    except ValueError as e:
+        return str(e)
+
 
 def _sup(ctx):
     return getattr(ctx.deps.client, 'supervisor', None) if ctx.deps.client else None

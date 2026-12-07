@@ -91,3 +91,37 @@ def test_visible_history_combines_channel_server_and_personal_scopes(tmp_path):
     assert {message.data for message in visible} == {
         'legacy-current', 'server-public', 'personal-other-server',
     }
+
+
+def test_init_db_migrates_legacy_guildsettings(tmp_path):
+    """GuildSettings should be migrated to include new v4 columns."""
+    uri = f"sqlite:///{tmp_path / 'legacy-gs.db'}"
+    legacy = create_engine(uri)
+    with legacy.begin() as connection:
+        # Create old-style guildsettings with only always_reply_channel_id
+        connection.execute(text(
+            "CREATE TABLE guildsettings ("
+            "guild_id BIGINT PRIMARY KEY, always_reply_channel_id BIGINT)"
+        ))
+        connection.execute(text(
+            "INSERT INTO guildsettings (guild_id, always_reply_channel_id) VALUES (123, 456)"
+        ))
+    legacy.dispose()
+
+    engine = init_db(uri)
+    columns = {column['name'] for column in inspect(engine).get_columns('guildsettings')}
+    
+    # Check that new columns exist
+    assert 'setup_complete' in columns
+    assert 'public_role_id' in columns
+    assert 'bot_channel_ids' in columns
+    assert 'language' in columns
+    assert 'show_typing' in columns
+    
+    # Check that existing data is preserved
+    with engine.connect() as connection:
+        row = connection.execute(text(
+            "SELECT guild_id, always_reply_channel_id FROM guildsettings WHERE guild_id = 123"
+        )).one()
+    assert row.guild_id == 123
+    assert row.always_reply_channel_id == 456

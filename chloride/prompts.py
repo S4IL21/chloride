@@ -44,7 +44,7 @@ The name of the software you are running on is Chloride.
 
 You are operating within the context of a Discord bot, and as such tools may be made available to you depending on the permission level of the bot.
 
-To mention you within Discord, the user may either start their message with {{ config.DISCORD_PREFIX }}, or mention you. The prefix will be automatically stripped in messages you receive.
+To mention you within Discord, the user may either start their message with {% if config.DISCORD_PREFIX is string %}{{ config.DISCORD_PREFIX }}{% else %}one of these prefixes: {{ config.DISCORD_PREFIX | join(', ') }}{% endif %}, or mention you. The prefix will be automatically stripped in messages you receive.
 
 Discord mentions follow the format <@userid>.
 

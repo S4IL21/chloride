@@ -144,3 +144,59 @@ def test_edit_image_uses_multipart_and_validates_output(monkeypatch):
 
     assert data == edited
     assert extension == 'webp'
+
+
+def test_validate_browser_url_rejects_local_addresses():
+    import pytest
+    
+    # Should reject localhost
+    with pytest.raises(ValueError, match="Local addresses"):
+        integrations._validate_browser_url("http://localhost/test")
+    
+    with pytest.raises(ValueError, match="Local addresses"):
+        integrations._validate_browser_url("http://127.0.0.1/test")
+    
+    # Should reject .local domains
+    with pytest.raises(ValueError, match="Local addresses"):
+        integrations._validate_browser_url("http://myserver.local/test")
+
+
+def test_validate_browser_url_adds_https_scheme():
+    result = integrations._validate_browser_url("example.com/page")
+    assert result == "https://example.com/page"
+
+
+def test_validate_browser_url_rejects_non_http_schemes():
+    import pytest
+    
+    with pytest.raises(ValueError, match="Only HTTP and HTTPS"):
+        integrations._validate_browser_url("ftp://example.com")
+    
+    with pytest.raises(ValueError, match="Only HTTP and HTTPS"):
+        integrations._validate_browser_url("javascript:alert(1)")
+
+
+def test_extract_text_content_removes_scripts_and_styles():
+    html = """
+    <html>
+    <head><style>body { color: red; }</style></head>
+    <body>
+        <script>alert('xss');</script>
+        <p>Hello World</p>
+        <div>Some content</div>
+    </body>
+    </html>
+    """
+    result = integrations._extract_text_content(html)
+    
+    assert "Hello World" in result
+    assert "Some content" in result
+    assert "alert" not in result
+    assert "color: red" not in result
+
+
+def test_extract_text_content_decodes_html_entities():
+    html = "<p>Hello &amp; World &lt;test&gt;</p>"
+    result = integrations._extract_text_content(html)
+    
+    assert "Hello & World <test>" in result

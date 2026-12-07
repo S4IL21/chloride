@@ -10,7 +10,7 @@ from .utils import now
 import logging
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 5
 
 adapter = TypeAdapter(ModelMessage)
 
@@ -43,9 +43,49 @@ class Automation(SQLModel, table=True):
     created_at: datetime = Field(default_factory = now)
 
 
+class Warning(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    user_id: int = Field(index=True)
+    guild_id: int = Field(index=True)
+    moderator_id: int
+    reason: str
+    created_at: datetime = Field(default_factory=now)
+
+
 class GuildSettings(SQLModel, table=True):
     guild_id: int = Field(primary_key=True)
+    setup_complete: bool = Field(default=False)
+    
+    # History sharing - which role determines "public" channels
+    public_role_id: Optional[int] = None  # None = use @everyone
+    
+    # Channel settings
     always_reply_channel_id: Optional[int] = None
+    bot_channel_ids: Optional[str] = None  # JSON list of channel IDs, None = all
+    log_channel_id: Optional[int] = None
+    
+    # Command settings
+    prefix: Optional[str] = None  # None = use global default
+    disabled_commands: Optional[str] = None  # JSON list of command names
+    
+    # Localization
+    language: str = Field(default='en')
+    
+    # Rate limiting (per-server override)
+    rate_limit: Optional[str] = None  # e.g. "5/m", None = use global
+    
+    # Welcome/goodbye
+    welcome_channel_id: Optional[int] = None
+    welcome_message: Optional[str] = None
+    goodbye_message: Optional[str] = None
+    
+    # Behavior
+    auto_mod_enabled: bool = Field(default=False)
+    history_retention_days: Optional[int] = None  # None = forever
+    embed_responses: bool = Field(default=True)
+    show_typing: bool = Field(default=True)
+    delete_command_messages: bool = Field(default=False)
+    interactive_buttons: bool = Field(default=True)  # Show feedback buttons on AI responses
 
 
 def init_db(db_uri: str):
@@ -89,6 +129,50 @@ def _migrate_schema(engine):
         if added_message_columns:
             logger.info("Migrated conversation history to scoped storage")
 
+        # Migrate GuildSettings for v4 schema
+        gs_columns = {column['name'] for column in inspect(connection).get_columns('guildsettings')}
+        gs_new_columns = [
+            ('setup_complete', 'BOOLEAN DEFAULT 0'),
+            ('public_role_id', 'BIGINT'),
+            ('bot_channel_ids', 'TEXT'),
+            ('log_channel_id', 'BIGINT'),
+            ('prefix', 'VARCHAR(10)'),
+            ('disabled_commands', 'TEXT'),
+            ('language', "VARCHAR(10) DEFAULT 'en'"),
+            ('rate_limit', 'VARCHAR(10)'),
+            ('welcome_channel_id', 'BIGINT'),
+            ('welcome_message', 'TEXT'),
+            ('goodbye_message', 'TEXT'),
+            ('auto_mod_enabled', 'BOOLEAN DEFAULT 0'),
+            ('history_retention_days', 'INTEGER'),
+            ('embed_responses', 'BOOLEAN DEFAULT 1'),
+            ('show_typing', 'BOOLEAN DEFAULT 1'),
+            ('delete_command_messages', 'BOOLEAN DEFAULT 0'),
+        ]
+        added_gs_columns = False
+        for column, definition in gs_new_columns:
+            if column not in gs_columns:
+                connection.execute(text(f"ALTER TABLE guildsettings ADD COLUMN {column} {definition}"))
+                added_gs_columns = True
+        if added_gs_columns:
+            logger.info("Migrated guild settings to v4 schema")
+
+        # Create Warning table if it doesn't exist (v5)
+        tables = inspect(connection).get_table_names()
+        if 'warning' not in tables:
+            connection.execute(text(
+                "CREATE TABLE warning ("
+                "id INTEGER PRIMARY KEY, "
+                "user_id BIGINT NOT NULL, "
+                "guild_id BIGINT NOT NULL, "
+                "moderator_id BIGINT NOT NULL, "
+                "reason TEXT NOT NULL, "
+                "created_at TIMESTAMP NOT NULL)"
+            ))
+            connection.execute(text("CREATE INDEX ix_warning_user_id ON warning (user_id)"))
+            connection.execute(text("CREATE INDEX ix_warning_guild_id ON warning (guild_id)"))
+            logger.info("Created warning table for moderation system")
+
         if version is None:
             connection.execute(text(
                 "INSERT INTO chloride_schema (id, version) VALUES (1, :version)"
@@ -99,11 +183,11 @@ def _migrate_schema(engine):
             ), {'version': SCHEMA_VERSION})
 
 
-def visible_history_statement(channel_id: int, guild_id: Optional[int], author_id: Optional[int]):
+def visible_history_statement(channel_id: int, guild_id: Optional[int], author_id: Optional[int], limit: int = 100):
     """Select history visible in this channel without crossing private-channel boundaries."""
     scopes = [Message.channel_id == channel_id]
     if author_id is not None:
         scopes.append(Message.author_id == author_id)
     if guild_id is not None:
         scopes.append(and_(Message.guild_id == guild_id, Message.shared.is_(True)))
-    return select(Message).where(or_(*scopes)).order_by(Message.created_at.desc())
+    return select(Message).where(or_(*scopes)).order_by(Message.created_at.desc()).limit(limit)

@@ -28,6 +28,9 @@ dependencies = [
     "typer>=0.24.1",
 ]
 
+[project.optional-dependencies]
+browser = ["playwright>=1.40.0"]
+
 [project.scripts]
 chloride = "chloride.main:app"
 

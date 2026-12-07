@@ -30,7 +30,7 @@ def test_slash_command_surface_excludes_removed_commands(tmp_path):
     assert {'channel-list', 'channel-create', 'channel-edit', 'channel-delete'} <= names
     assert {
         'search', 'summarize', 'analyze', 'preview', 'image', 'edit-image', 'reboot',
-        'always-reply', 'always-reply-disable',
+        'always-reply', 'always-reply-disable', 'setup', 'settings',
     } <= names
     assert {'guide', 'interrupt'}.isdisjoint(names)
     assert bot.allowed_mentions.everyone is False
