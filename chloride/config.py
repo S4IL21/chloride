@@ -95,6 +95,7 @@ class Config(BaseModel):
 
     DISCORD_TOKEN: Optional[str] = None
     DISCORD_PREFIX: str | List[str] = '-- '
+    RESPOND_TO_BOTS: bool = False  # If True, respond to other bots when they ping this bot
     TIERS: Optional[Dict[str, Tier]] = None
 
     @property

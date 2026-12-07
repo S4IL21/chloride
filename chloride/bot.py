@@ -1739,8 +1739,17 @@ class ChlorideBot(discord.Client):
 
     async def on_message(self, message: discord.Message):
 
-        if message.author == self.user or message.author.bot:
+        # Never respond to ourselves
+        if message.author == self.user:
             return
+
+        # Handle bot messages - only respond if configured and bot mentions us
+        if message.author.bot:
+            if not self.config.RESPOND_TO_BOTS:
+                return
+            # Only respond to bots that explicitly mention us
+            if self.user not in message.mentions:
+                return
 
         blocked, reason = moderation.is_blocked(self.engine, message.author.id)
         if blocked: return
