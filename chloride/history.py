@@ -10,7 +10,7 @@ from .utils import now
 import logging
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 adapter = TypeAdapter(ModelMessage)
 
@@ -53,39 +53,23 @@ class Warning(SQLModel, table=True):
 
 
 class GuildSettings(SQLModel, table=True):
+    """Per-server settings configured by server admins, not bot owners."""
     guild_id: int = Field(primary_key=True)
     setup_complete: bool = Field(default=False)
     
     # History sharing - which role determines "public" channels
     public_role_id: Optional[int] = None  # None = use @everyone
     
-    # Channel settings
-    always_reply_channel_id: Optional[int] = None
-    bot_channel_ids: Optional[str] = None  # JSON list of channel IDs, None = all
+    # Always-reply channels (JSON list of channel IDs)
+    always_reply_channel_ids: Optional[str] = None
+    
+    # Moderation log channel
     log_channel_id: Optional[int] = None
-    
-    # Command settings
-    prefix: Optional[str] = None  # None = use global default
-    disabled_commands: Optional[str] = None  # JSON list of command names
-    
-    # Localization
-    language: str = Field(default='en')
-    
-    # Rate limiting (per-server override)
-    rate_limit: Optional[str] = None  # e.g. "5/m", None = use global
     
     # Welcome/goodbye
     welcome_channel_id: Optional[int] = None
     welcome_message: Optional[str] = None
     goodbye_message: Optional[str] = None
-    
-    # Behavior
-    auto_mod_enabled: bool = Field(default=False)
-    history_retention_days: Optional[int] = None  # None = forever
-    embed_responses: bool = Field(default=True)
-    show_typing: bool = Field(default=True)
-    delete_command_messages: bool = Field(default=False)
-    interactive_buttons: bool = Field(default=True)  # Show feedback buttons on AI responses
 
 
 def init_db(db_uri: str):
@@ -172,6 +156,18 @@ def _migrate_schema(engine):
             connection.execute(text("CREATE INDEX ix_warning_user_id ON warning (user_id)"))
             connection.execute(text("CREATE INDEX ix_warning_guild_id ON warning (guild_id)"))
             logger.info("Created warning table for moderation system")
+
+        # Migrate to multi-channel always-reply (v6)
+        if 'always_reply_channel_ids' not in gs_columns:
+            connection.execute(text("ALTER TABLE guildsettings ADD COLUMN always_reply_channel_ids TEXT"))
+            # Migrate old single-channel to new multi-channel format
+            if 'always_reply_channel_id' in gs_columns:
+                connection.execute(text(
+                    "UPDATE guildsettings SET always_reply_channel_ids = "
+                    "'[' || always_reply_channel_id || ']' "
+                    "WHERE always_reply_channel_id IS NOT NULL"
+                ))
+            logger.info("Migrated guild settings to v6 schema (multi-channel always-reply)")
 
         if version is None:
             connection.execute(text(

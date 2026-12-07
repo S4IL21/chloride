@@ -1,7 +1,6 @@
 """Tests for the per-server setup and settings system."""
 
 import json
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from sqlmodel import Session
@@ -12,13 +11,14 @@ from chloride.setup import (
     SetupWizard,
     SettingsView,
     get_guild_settings,
-    is_channel_allowed,
+    is_always_reply_channel,
 )
 
 
 def _mock_guild(guild_id: int = 123456789):
     guild = MagicMock()
     guild.id = guild_id
+    guild.roles = []
     guild.get_role = MagicMock(return_value=None)
     guild.get_channel = MagicMock(return_value=None)
     return guild
@@ -34,21 +34,11 @@ def test_defaults_has_expected_keys():
     """Verify all expected default settings are present."""
     expected_keys = {
         'public_role_id',
-        'always_reply_channel_id',
-        'bot_channel_ids',
-        'prefix',
-        'language',
-        'rate_limit',
-        'disabled_commands',
+        'always_reply_channel_ids',
         'log_channel_id',
         'welcome_channel_id',
         'welcome_message',
         'goodbye_message',
-        'auto_mod_enabled',
-        'history_retention_days',
-        'embed_responses',
-        'show_typing',
-        'delete_command_messages',
     }
     assert set(DEFAULTS.keys()) == expected_keys
 
@@ -60,9 +50,8 @@ def test_get_guild_settings_creates_defaults(tmp_path):
     settings = get_guild_settings(engine, 123456789)
     
     assert settings.guild_id == 123456789
-    assert settings.language == 'en'
     assert settings.public_role_id is None
-    assert settings.show_typing is True
+    assert settings.always_reply_channel_ids is None
 
 
 def test_get_guild_settings_returns_existing(tmp_path):
@@ -71,43 +60,42 @@ def test_get_guild_settings_returns_existing(tmp_path):
     
     # Create settings
     with Session(engine) as session:
-        settings = GuildSettings(guild_id=123456789, language='es', prefix='!')
+        settings = GuildSettings(guild_id=123456789, log_channel_id=999)
         session.add(settings)
         session.commit()
     
     # Retrieve
     settings = get_guild_settings(engine, 123456789)
     
-    assert settings.language == 'es'
-    assert settings.prefix == '!'
+    assert settings.log_channel_id == 999
 
 
-def test_is_channel_allowed_no_restriction(tmp_path):
-    """is_channel_allowed should return True when no restriction is set."""
+def test_is_always_reply_channel_no_channels(tmp_path):
+    """is_always_reply_channel should return False when no channels set."""
     engine = init_db(f"sqlite:///{tmp_path / 'test.db'}")
     
-    assert is_channel_allowed(engine, 123456789, 111111111) is True
+    assert is_always_reply_channel(engine, 123456789, 111111111) is False
 
 
-def test_is_channel_allowed_with_restriction(tmp_path):
-    """is_channel_allowed should respect bot_channel_ids restriction."""
+def test_is_always_reply_channel_with_channels(tmp_path):
+    """is_always_reply_channel should return True for configured channels."""
     engine = init_db(f"sqlite:///{tmp_path / 'test.db'}")
     
     allowed_channels = [111111111, 222222222]
     with Session(engine) as session:
         settings = GuildSettings(
             guild_id=123456789,
-            bot_channel_ids=json.dumps(allowed_channels),
+            always_reply_channel_ids=json.dumps(allowed_channels),
         )
         session.add(settings)
         session.commit()
     
-    # Allowed channel
-    assert is_channel_allowed(engine, 123456789, 111111111) is True
-    assert is_channel_allowed(engine, 123456789, 222222222) is True
+    # Allowed channels
+    assert is_always_reply_channel(engine, 123456789, 111111111) is True
+    assert is_always_reply_channel(engine, 123456789, 222222222) is True
     
-    # Not allowed channel
-    assert is_channel_allowed(engine, 123456789, 333333333) is False
+    # Not in list
+    assert is_always_reply_channel(engine, 123456789, 333333333) is False
 
 
 def test_guild_settings_model_has_all_fields(tmp_path):
@@ -119,21 +107,11 @@ def test_guild_settings_model_has_all_fields(tmp_path):
             guild_id=123456789,
             setup_complete=True,
             public_role_id=111,
-            always_reply_channel_id=222,
-            bot_channel_ids='[333, 444]',
+            always_reply_channel_ids='[222, 333]',
             log_channel_id=555,
-            prefix='!',
-            disabled_commands='["foo", "bar"]',
-            language='es',
-            rate_limit='5/m',
             welcome_channel_id=666,
             welcome_message='Welcome {user}!',
             goodbye_message='Goodbye {user}!',
-            auto_mod_enabled=True,
-            history_retention_days=30,
-            embed_responses=False,
-            show_typing=False,
-            delete_command_messages=True,
         )
         session.add(settings)
         session.commit()
@@ -142,9 +120,7 @@ def test_guild_settings_model_has_all_fields(tmp_path):
         retrieved = session.get(GuildSettings, 123456789)
         assert retrieved.setup_complete is True
         assert retrieved.public_role_id == 111
-        assert retrieved.language == 'es'
-        assert retrieved.rate_limit == '5/m'
-        assert retrieved.show_typing is False
+        assert retrieved.log_channel_id == 555
 
 
 def test_setup_wizard_loads_existing_settings(tmp_path):
@@ -152,17 +128,16 @@ def test_setup_wizard_loads_existing_settings(tmp_path):
     engine = init_db(f"sqlite:///{tmp_path / 'test.db'}")
     
     with Session(engine) as session:
-        settings = GuildSettings(guild_id=123456789, language='fr', prefix='?')
+        settings = GuildSettings(guild_id=123456789, log_channel_id=888)
         session.add(settings)
         session.commit()
     
     guild = _mock_guild()
     user = _mock_user()
     
-    wizard = SetupWizard(guild, engine, user)
+    wizard = SetupWizard(guild, engine, user, "TestBot")
     
-    assert wizard.settings.get('language') == 'fr'
-    assert wizard.settings.get('prefix') == '?'
+    assert wizard.settings.get('log_channel_id') == 888
 
 
 def test_setup_wizard_saves_settings(tmp_path):
@@ -171,12 +146,13 @@ def test_setup_wizard_saves_settings(tmp_path):
     guild = _mock_guild()
     user = _mock_user()
     
-    wizard = SetupWizard(guild, engine, user)
-    wizard.settings['language'] = 'de'
-    wizard.settings['prefix'] = '!!'
+    wizard = SetupWizard(guild, engine, user, "TestBot")
+    wizard.settings['log_channel_id'] = 777
+    wizard.settings['welcome_message'] = 'Hello!'
     wizard._save_settings()
     
     with Session(engine) as session:
         settings = session.get(GuildSettings, 123456789)
-        assert settings.language == 'de'
-        assert settings.prefix == '!!'
+        assert settings.log_channel_id == 777
+        assert settings.welcome_message == 'Hello!'
+        assert settings.setup_complete is True

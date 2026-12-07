@@ -150,6 +150,13 @@ COMMAND_CATEGORIES = {
         'help': 'Show this help menu',
     },
     'Moderation': {
+        'kick': 'Kick a user from the server',
+        'ban': 'Ban a user from the server',
+        'unban': 'Unban a user by ID',
+        'timeout': 'Timeout a user for a specified duration',
+        'purge': 'Delete recent messages in a channel',
+        'warn': 'Issue a warning to a user',
+        'warnings': 'View warnings for a user',
         'reset': 'Clear assistant history in the current channel',
     },
     'Channels': {
@@ -161,8 +168,8 @@ COMMAND_CATEGORIES = {
     'Admin': {
         'setup': 'Configure the bot for this server',
         'settings': 'View and modify server settings',
-        'always-reply': 'Make the bot answer every message in a channel',
-        'always-reply-disable': 'Disable the always-reply channel',
+        'always-reply': 'Toggle always-reply for a channel',
+        'always-reply-list': 'List all always-reply channels',
         'reboot': 'Reboot the bot process (bot admin only)',
     },
 }
@@ -246,174 +253,6 @@ class HelpView(discord.ui.View):
         return embed
 
 
-class ResponseButtonsView(discord.ui.View):
-    """Interactive buttons for AI responses: feedback, regenerate, delete."""
-    
-    def __init__(
-        self,
-        *,
-        original_author_id: int,
-        bot: 'ChlorideBot',
-        channel: discord.abc.Messageable,
-        prompt_parts: list,
-        tier: 'Tier',
-        message: Optional[discord.Message] = None,
-    ):
-        super().__init__(timeout=300)  # 5 minute timeout
-        self.original_author_id = original_author_id
-        self.bot = bot
-        self.channel = channel
-        self.prompt_parts = prompt_parts
-        self.tier = tier
-        self.original_message = message
-        self.bot_response_message: Optional[discord.Message] = None
-    
-    def _can_control(self, user: discord.User | discord.Member) -> bool:
-        """Check if user can use regenerate/delete (author or admin)."""
-        if user.id == self.original_author_id:
-            return True
-        # Check if user is a server admin
-        if hasattr(user, 'guild_permissions') and user.guild_permissions.administrator:
-            return True
-        return False
-    
-    @discord.ui.button(emoji="👍", style=discord.ButtonStyle.secondary)
-    async def thumbs_up(self, interaction: discord.Interaction, button: discord.ui.Button):
-        """Positive feedback button."""
-        await interaction.response.send_message(
-            "Thanks for the positive feedback! 👍",
-            ephemeral=True,
-        )
-        logger.info(
-            "Positive feedback received user=%s guild=%s channel=%s",
-            interaction.user.id,
-            getattr(interaction.guild, 'id', None),
-            getattr(interaction.channel, 'id', None),
-        )
-    
-    @discord.ui.button(emoji="👎", style=discord.ButtonStyle.secondary)
-    async def thumbs_down(self, interaction: discord.Interaction, button: discord.ui.Button):
-        """Negative feedback button."""
-        await interaction.response.send_message(
-            "Thanks for the feedback. I'll try to do better! 👎",
-            ephemeral=True,
-        )
-        logger.info(
-            "Negative feedback received user=%s guild=%s channel=%s",
-            interaction.user.id,
-            getattr(interaction.guild, 'id', None),
-            getattr(interaction.channel, 'id', None),
-        )
-    
-    @discord.ui.button(emoji="🔄", style=discord.ButtonStyle.secondary)
-    async def regenerate(self, interaction: discord.Interaction, button: discord.ui.Button):
-        """Regenerate the response."""
-        if not self._can_control(interaction.user):
-            return await interaction.response.send_message(
-                "Only the original author or administrators can regenerate responses.",
-                ephemeral=True,
-            )
-        
-        # Check if user is still allowed
-        blocked, reason = moderation.is_blocked(self.bot.engine, interaction.user.id)
-        if blocked:
-            return await interaction.response.send_message(
-                reason or "You can't do that!",
-                ephemeral=True,
-            )
-        
-        allowed, tier = self.bot._may_chat(interaction.user)
-        if not allowed:
-            return await interaction.response.send_message(
-                "You don't have permission to regenerate responses.",
-                ephemeral=True,
-            )
-        
-        # Check rate limit
-        if self.bot._rate_limited(interaction.user.id, tier, getattr(interaction.guild, 'id', None)):
-            return await interaction.response.send_message(
-                "You are being rate limited. Try again shortly.",
-                ephemeral=True,
-            )
-        
-        await interaction.response.send_message(
-            "Regenerating response...",
-            ephemeral=True,
-        )
-        
-        # Delete the old response if possible
-        if self.bot_response_message:
-            try:
-                await self.bot_response_message.delete()
-            except discord.HTTPException:
-                pass
-        
-        # Regenerate the response
-        logger.info(
-            "Regenerating response user=%s guild=%s channel=%s",
-            interaction.user.id,
-            getattr(interaction.guild, 'id', None),
-            getattr(interaction.channel, 'id', None),
-        )
-        
-        await self.bot._respond_in_channel(
-            self.channel,
-            self.prompt_parts,
-            tier=tier,
-            author=interaction.user,
-            message=self.original_message,
-            include_saved_history=False,  # Don't duplicate history
-        )
-        
-        self.stop()
-    
-    @discord.ui.button(emoji="🗑️", style=discord.ButtonStyle.danger)
-    async def delete_response(self, interaction: discord.Interaction, button: discord.ui.Button):
-        """Delete the bot's response."""
-        if not self._can_control(interaction.user):
-            return await interaction.response.send_message(
-                "Only the original author or administrators can delete responses.",
-                ephemeral=True,
-            )
-        
-        if self.bot_response_message:
-            try:
-                await self.bot_response_message.delete()
-                await interaction.response.send_message(
-                    "Response deleted.",
-                    ephemeral=True,
-                )
-                logger.info(
-                    "Response deleted by user=%s guild=%s channel=%s",
-                    interaction.user.id,
-                    getattr(interaction.guild, 'id', None),
-                    getattr(interaction.channel, 'id', None),
-                )
-            except discord.HTTPException as e:
-                await interaction.response.send_message(
-                    f"Could not delete the response: {e}",
-                    ephemeral=True,
-                )
-        else:
-            await interaction.response.send_message(
-                "Response message not found.",
-                ephemeral=True,
-            )
-        
-        self.stop()
-    
-    async def on_timeout(self):
-        """Disable buttons after timeout."""
-        for item in self.children:
-            if isinstance(item, discord.ui.Button):
-                item.disabled = True
-        
-        if self.bot_response_message:
-            try:
-                await self.bot_response_message.edit(view=self)
-            except discord.HTTPException:
-                pass
-
 class ChlorideBot(discord.Client):
     def __init__(self, config: Config, agent: Agent, model: Model | str, engine: Engine, *args, **kwargs):
         kwargs.setdefault('allowed_mentions', discord.AllowedMentions.none())
@@ -439,12 +278,6 @@ class ChlorideBot(discord.Client):
         self.started_at = time.monotonic()
         self._guild_settings_cache: dict[int, tuple[float, Optional[GuildSettings]]] = {}  # guild_id : (timestamp, settings)
         self._guild_settings_ttl = 60.0
-        with Session(self.engine) as session:
-            self.always_reply_channels = {
-                row.guild_id: row.always_reply_channel_id
-                for row in session.exec(select(GuildSettings)).all()
-                if row.always_reply_channel_id is not None
-            }
 
         self.scheduler = reminders.Scheduler(self)
 
@@ -746,13 +579,25 @@ class ChlorideBot(discord.Client):
                     select(func.count(Message.id)).where(Message.channel_id == channel_id)
                 ).one() if channel_id is not None else 0
             uptime = int(time.monotonic() - self.started_at)
-            always_reply_channel = self.always_reply_channels.get(interaction.guild_id) if interaction.guild_id else None
+            always_reply_text = "disabled"
+            if interaction.guild_id:
+                settings = self._get_guild_settings(interaction.guild_id)
+                if settings and settings.always_reply_channel_ids:
+                    try:
+                        import json
+                        channel_ids = json.loads(settings.always_reply_channel_ids)
+                        if channel_ids:
+                            always_reply_text = ", ".join(f"<#{cid}>" for cid in channel_ids[:5])
+                            if len(channel_ids) > 5:
+                                always_reply_text += f" (+{len(channel_ids) - 5} more)"
+                    except (json.JSONDecodeError, TypeError):
+                        pass
             text = (
                 f"Online. Uptime: {uptime // 3600}h {(uptime % 3600) // 60}m. "
                 f"Latency: {round(self.latency * 1000)}ms. "
                 f"Current channel: {'active' if channel_id in self.active_runs else 'idle'}; "
                 f"history entries: {history_count}; "
-                f"always-reply channel: {f'<#{always_reply_channel}>' if always_reply_channel else 'disabled'}."
+                f"always-reply channels: {always_reply_text}."
             )
             await self._ephemeral(interaction, text)
 
@@ -920,7 +765,7 @@ class ChlorideBot(discord.Client):
             text = "\n".join(lines) or "This server has no channels."
             await self._ephemeral(interaction, text[:1900])
 
-        @self.tree.command(name='always-reply', description='Make Chloride answer every human message in a channel.')
+        @self.tree.command(name='always-reply', description='Toggle always-reply for a channel (bot responds to every message).')
         @discord.app_commands.guild_only()
         @discord.app_commands.default_permissions(administrator=True)
         async def always_reply(interaction: discord.Interaction, channel: discord.TextChannel):
@@ -936,35 +781,58 @@ class ChlorideBot(discord.Client):
             permissions = channel.permissions_for(bot_member) if bot_member is not None else None
             if permissions is None or not (permissions.view_channel and permissions.send_messages and permissions.read_message_history):
                 return await self._ephemeral(interaction, "I need View Channel, Send Messages, and Read Message History in that channel.")
+            
+            import json
             with Session(self.engine) as session:
                 settings = session.get(GuildSettings, interaction.guild.id) or GuildSettings(guild_id=interaction.guild.id)
-                settings.always_reply_channel_id = channel.id
+                try:
+                    channel_ids = json.loads(settings.always_reply_channel_ids) if settings.always_reply_channel_ids else []
+                except (json.JSONDecodeError, TypeError):
+                    channel_ids = []
+                
+                if channel.id in channel_ids:
+                    # Remove channel
+                    channel_ids.remove(channel.id)
+                    action = "removed from"
+                else:
+                    # Add channel
+                    channel_ids.append(channel.id)
+                    action = "added to"
+                
+                settings.always_reply_channel_ids = json.dumps(channel_ids) if channel_ids else None
                 session.add(settings)
                 session.commit()
-            self.always_reply_channels[interaction.guild.id] = channel.id
-            logger.info("Always-reply configured actor=%s guild=%s channel=%s", interaction.user.id, interaction.guild.id, channel.id)
-            await self._ephemeral(interaction, f"I will now answer every human message in {channel.mention}.")
+                # Invalidate cache
+                self._guild_settings_cache.pop(interaction.guild.id, None)
+            
+            logger.info("Always-reply %s actor=%s guild=%s channel=%s", action, interaction.user.id, interaction.guild.id, channel.id)
+            await self._ephemeral(interaction, f"{channel.mention} has been {action} always-reply channels.")
 
-        @self.tree.command(name='always-reply-disable', description='Disable this server\'s always-reply channel.')
+        @self.tree.command(name='always-reply-list', description='List all always-reply channels.')
         @discord.app_commands.guild_only()
-        @discord.app_commands.default_permissions(administrator=True)
-        async def always_reply_disable(interaction: discord.Interaction):
+        async def always_reply_list(interaction: discord.Interaction):
             if await self._require_setup(interaction):
                 return
             if await self._reject_blocked(interaction):
                 return
-            if not self._is_guild_admin(interaction) or interaction.guild is None:
-                return await self._ephemeral(interaction, "Only this server's owner or administrators can configure always-reply channels.")
-            with Session(self.engine) as session:
-                settings = session.get(GuildSettings, interaction.guild.id)
-                if settings is not None:
-                    session.delete(settings)
-                    session.commit()
-            removed = self.always_reply_channels.pop(interaction.guild.id, None)
-            logger.info("Always-reply disabled actor=%s guild=%s previous_channel=%s", interaction.user.id, interaction.guild.id, removed)
-            await self._ephemeral(interaction, "Always-reply has been disabled for this server.")
+            if interaction.guild is None:
+                return await self._ephemeral(interaction, "This command can only be used in a server.")
+            
+            settings = self._get_guild_settings(interaction.guild.id)
+            if not settings or not settings.always_reply_channel_ids:
+                return await self._ephemeral(interaction, "No always-reply channels configured.")
+            
+            import json
+            try:
+                channel_ids = json.loads(settings.always_reply_channel_ids)
+                if not channel_ids:
+                    return await self._ephemeral(interaction, "No always-reply channels configured.")
+                channels = ", ".join(f"<#{cid}>" for cid in channel_ids)
+                await self._ephemeral(interaction, f"Always-reply channels: {channels}")
+            except (json.JSONDecodeError, TypeError):
+                await self._ephemeral(interaction, "No always-reply channels configured.")
 
-        @self.tree.command(name='setup', description='Configure Chloride for this server.')
+        @self.tree.command(name='setup', description='Configure the bot for this server.')
         @discord.app_commands.guild_only()
         @discord.app_commands.default_permissions(administrator=True)
         async def setup_command(interaction: discord.Interaction):
@@ -973,7 +841,8 @@ class ChlorideBot(discord.Client):
             if not self._is_guild_admin(interaction) or interaction.guild is None:
                 return await self._ephemeral(interaction, "Only this server's owner or administrators can run setup.")
             
-            wizard = setup.SetupWizard(interaction.guild, self.engine, interaction.user)
+            bot_name = self.user.display_name if self.user else "the bot"
+            wizard = setup.SetupWizard(interaction.guild, self.engine, interaction.user, bot_name)
             await interaction.response.send_message(embed=wizard.build_embed(), view=wizard, ephemeral=True)
 
         @self.tree.command(name='settings', description='View and modify server settings.')
@@ -985,7 +854,8 @@ class ChlorideBot(discord.Client):
             if not self._is_guild_admin(interaction) or interaction.guild is None:
                 return await self._ephemeral(interaction, "Only this server's owner or administrators can view settings.")
             
-            view = setup.SettingsView(interaction.guild, self.engine, interaction.user)
+            bot_name = self.user.display_name if self.user else "the bot"
+            view = setup.SettingsView(interaction.guild, self.engine, interaction.user, bot_name)
             await interaction.response.send_message(embed=view.build_embed(), view=view, ephemeral=True)
 
         @self.tree.command(name='help', description='Show all available commands and how to use them.')
@@ -1346,16 +1216,25 @@ class ChlorideBot(discord.Client):
             await self._ephemeral(interaction, "The command could not be completed.")
 
     async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel):
-        if self.always_reply_channels.get(channel.guild.id) != channel.id:
-            return
+        """Remove deleted channels from always-reply list."""
+        import json
         with Session(self.engine) as session:
             settings = session.get(GuildSettings, channel.guild.id)
-            if settings is not None:
-                settings.always_reply_channel_id = None
+            if settings is None or not settings.always_reply_channel_ids:
+                return
+            try:
+                channel_ids = json.loads(settings.always_reply_channel_ids)
+                if channel.id not in channel_ids:
+                    return
+                channel_ids.remove(channel.id)
+                settings.always_reply_channel_ids = json.dumps(channel_ids) if channel_ids else None
                 session.add(settings)
                 session.commit()
-        self.always_reply_channels.pop(channel.guild.id, None)
-        logger.info("Always-reply channel was deleted guild=%s channel=%s", channel.guild.id, channel.id)
+                # Invalidate cache
+                self._guild_settings_cache.pop(channel.guild.id, None)
+                logger.info("Always-reply channel was deleted guild=%s channel=%s", channel.guild.id, channel.id)
+            except (json.JSONDecodeError, TypeError):
+                pass
 
     async def on_guild_join(self, guild: discord.Guild):
         """Prompt server administrators to run /setup when the bot joins."""
@@ -1388,18 +1267,16 @@ class ChlorideBot(discord.Client):
             logger.warning("Could not find a channel to send setup prompt in guild=%s", guild.id)
             return
         
+        bot_name = self.user.display_name if self.user else "the bot"
         embed = discord.Embed(
-            title="👋 Thanks for adding Chloride!",
+            title=f"👋 Thanks for adding {bot_name}!",
             description=(
-                "To get started, a server administrator should run **`/setup`** to configure the bot for your server.\n\n"
+                f"To get started, a server administrator should run **`/setup`** to configure {bot_name} for your server.\n\n"
                 "This will let you set up:\n"
                 "• 🔓 Which role determines public channels for shared history\n"
-                "• 💬 Auto-reply channels\n"
-                "• 📍 Channel restrictions\n"
-                "• 🌐 Language preferences\n"
-                "• ⏱️ Rate limits\n"
-                "• 👋 Welcome messages\n"
-                "• And more!\n\n"
+                "• 💬 Always-reply channels\n"
+                "• 📋 Moderation log channel\n"
+                "• 👋 Welcome/goodbye messages\n\n"
                 "You can always change these settings later with **`/settings`**."
             ),
             color=discord.Color.blurple(),
@@ -1859,13 +1736,27 @@ class ChlorideBot(discord.Client):
 
     async def on_message(self, message: discord.Message):
 
-        if message.author == self.user or message.author.bot: # let's not allow bots to talk to Chloride
+        if message.author == self.user or message.author.bot:
             return
 
         blocked, reason = moderation.is_blocked(self.engine, message.author.id)
         if blocked: return
 
+        allowed, tier = self._may_chat(message.author)
+        if not allowed:
+            return
+
+        # Check if bot is being addressed
+        always_reply = bool(
+            message.guild
+            and setup.is_always_reply_channel(self.engine, message.guild.id, message.channel.id)
+        )
+        addressed = (message.guild is None) or always_reply or (self.user in message.mentions) or message.content.startswith(self.config.prefixes) or await self._is_reply2bot(message)
+        if not addressed:
+            return
+
         # Check if setup has been completed for this server
+        # Only show warning when bot is actually being addressed
         if message.guild:
             with Session(self.engine) as session:
                 settings = session.get(GuildSettings, message.guild.id)
@@ -1873,12 +1764,13 @@ class ChlorideBot(discord.Client):
                     # Only respond once per channel to avoid spam
                     if message.channel.id not in self._setup_warned_channels:
                         self._setup_warned_channels.add(message.channel.id)
+                        bot_name = self.user.display_name if self.user else "the bot"
                         embed = discord.Embed(
                             title="⚠️ Setup Required",
                             description=(
-                                "This server hasn't been configured yet!\n\n"
-                                "A server administrator needs to run **`/setup`** before I can respond to messages.\n\n"
-                                "This only takes a minute and lets you customize how I work in your server."
+                                f"This server hasn't been configured for {bot_name} yet!\n\n"
+                                f"A server administrator needs to run **`/setup`** before {bot_name} can respond to messages.\n\n"
+                                "This only takes a minute and lets you customize how the bot works in your server."
                             ),
                             color=discord.Color.orange(),
                         )
@@ -1888,22 +1780,6 @@ class ChlorideBot(discord.Client):
                         except discord.HTTPException:
                             pass
                     return
-
-        # Check if bot is restricted to certain channels in this server
-        if message.guild and not setup.is_channel_allowed(self.engine, message.guild.id, message.channel.id):
-            return
-
-        allowed, tier = self._may_chat(message.author)
-        if not allowed:
-            return
-
-        always_reply = bool(
-            message.guild
-            and self.always_reply_channels.get(message.guild.id) == message.channel.id
-        )
-        addressed = (message.guild is None) or always_reply or (self.user in message.mentions) or message.content.startswith(self.config.prefixes) or await self._is_reply2bot(message)
-        if not addressed:
-            return
 
         await self._wait_for_rate_slot(message.author.id, tier, message.guild.id if message.guild else None)
         if not self._author_still_allowed(message.author):
@@ -1980,17 +1856,9 @@ class ChlorideBot(discord.Client):
         files_to_attach: list[str] = []
 
         deps = None
-        
-        # Check if typing indicator should be shown for this guild
         guild = getattr(channel, 'guild', None)
-        show_typing = True
-        if guild:
-            with Session(self.engine) as session:
-                settings = session.get(GuildSettings, guild.id)
-                if settings:
-                    show_typing = settings.show_typing
         
-        async with channel.typing() if show_typing else asyncio.nullcontext():
+        async with channel.typing():
             start = time.time()
 
             try:
@@ -2157,23 +2025,7 @@ class ChlorideBot(discord.Client):
             )
         files = files[:10]
 
-        # Check if interactive buttons are enabled for this guild
-        buttons_view: Optional[ResponseButtonsView] = None
-        if guild:
-            with Session(self.engine) as session:
-                settings = session.get(GuildSettings, guild.id)
-                if settings is None or settings.interactive_buttons:
-                    buttons_view = ResponseButtonsView(
-                        original_author_id=getattr(author, 'id', 0),
-                        bot=self,
-                        channel=channel,
-                        prompt_parts=list(prompt_parts),
-                        tier=tier,
-                        message=message,
-                    )
-
         cleanup_files = code_files
-        bot_response_message: Optional[discord.Message] = None
         try:
             for i, chunk in enumerate(chunks):
                 kwargs = {'allowed_mentions': allowed_mentions}
@@ -2182,20 +2034,12 @@ class ChlorideBot(discord.Client):
                 if is_last_chunk and files:
                     kwargs['files'] = files
                 
-                # Add buttons to the final message
-                if is_last_chunk and buttons_view:
-                    kwargs['view'] = buttons_view
-                
                 if i == 0:
-                    bot_response_message = await _reply_or_send(reply_target, channel, chunk, **kwargs)
+                    await _reply_or_send(reply_target, channel, chunk, **kwargs)
                     if not is_last_chunk:
                         continue
                 else:
-                    bot_response_message = await channel.send(chunk, **kwargs)
-            
-            # Store the bot's response message in the view for delete/edit
-            if buttons_view and bot_response_message:
-                buttons_view.bot_response_message = bot_response_message
+                    await channel.send(chunk, **kwargs)
         finally:
             for p in cleanup_files:
                 try: os.unlink(p)
