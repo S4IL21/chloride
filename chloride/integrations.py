@@ -324,13 +324,15 @@ def _validate_browser_url(url: str) -> str:
     if len(url) > 2000:
         raise ValueError("URL is too long.")
     
-    # Add scheme if missing, but only if no scheme present
-    if '://' not in url:
-        url = 'https://' + url
-    
+    # Check scheme - only allow http/https
     parsed = urlparse(url)
-    if parsed.scheme not in {'http', 'https'}:
+    if parsed.scheme and parsed.scheme not in {'http', 'https'}:
         raise ValueError("Only HTTP and HTTPS URLs are allowed.")
+    
+    # Add scheme if missing
+    if not parsed.scheme:
+        url = 'https://' + url
+        parsed = urlparse(url)
     if not parsed.netloc:
         raise ValueError("Invalid URL.")
     

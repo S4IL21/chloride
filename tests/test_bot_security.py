@@ -339,7 +339,7 @@ def test_on_message_always_answers_dms_and_configured_channels(tmp_path, monkeyp
     bot_user = SimpleNamespace(id=1)
     bot = object.__new__(ChlorideBot)
     bot._connection = SimpleNamespace(user=bot_user)
-    bot.user = bot_user
+    # bot.user is a property that reads from _connection.user, so no need to set it
     bot.engine = engine
     bot.config = _config(DISCORD_PREFIX='--')
     bot._setup_warned_channels = set()
