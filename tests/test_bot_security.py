@@ -30,7 +30,7 @@ def test_slash_command_surface_excludes_removed_commands(tmp_path):
     assert {'channel-list', 'channel-create', 'channel-edit', 'channel-delete'} <= names
     assert {
         'search', 'summarize', 'analyze', 'preview', 'image', 'edit-image', 'reboot',
-        'always-reply', 'always-reply-disable', 'setup', 'settings',
+        'always-reply', 'always-reply-list', 'setup', 'settings',
     } <= names
     assert {'guide', 'interrupt'}.isdisjoint(names)
     assert bot.allowed_mentions.everyone is False
@@ -231,6 +231,10 @@ def test_deleted_reply_target_falls_back_to_one_channel_message():
 
 def test_server_admin_cannot_reset_shared_history(tmp_path, monkeypatch):
     engine = init_db(f"sqlite:///{tmp_path / 'bot.db'}")
+    # Setup must be complete for commands to work
+    with Session(engine) as session:
+        session.add(GuildSettings(guild_id=10, setup_complete=True))
+        session.commit()
     bot = ChlorideBot(_config(), SimpleNamespace(), 'test:model', engine, intents=discord.Intents.none())
     bot._ephemeral = AsyncMock()
     guild = SimpleNamespace(id=10, owner_id=99)
@@ -261,6 +265,10 @@ def test_global_admin_reset_deletes_only_current_channel(tmp_path, monkeypatch):
         'admin': Tier(allowed_roles_or_user_ids=[42], allowed_tools=['*']),
         'default': Tier(),
     })
+    # Setup must be complete for commands to work
+    with Session(engine) as session:
+        session.add(GuildSettings(guild_id=10, setup_complete=True))
+        session.commit()
     bot = ChlorideBot(config, SimpleNamespace(), 'test:model', engine, intents=discord.Intents.none())
     bot._ephemeral = AsyncMock()
     guild = SimpleNamespace(id=10, owner_id=99)
@@ -286,6 +294,10 @@ def test_global_admin_reset_deletes_only_current_channel(tmp_path, monkeypatch):
 def test_always_reply_configuration_is_persisted(tmp_path, monkeypatch):
     import json
     engine = init_db(f"sqlite:///{tmp_path / 'bot.db'}")
+    # Setup must be complete for commands to work
+    with Session(engine) as session:
+        session.add(GuildSettings(guild_id=10, setup_complete=True))
+        session.commit()
     bot = ChlorideBot(_config(), SimpleNamespace(), 'test:model', engine, intents=discord.Intents.none())
     bot._ephemeral = AsyncMock()
     guild = SimpleNamespace(id=10, owner_id=42)
@@ -324,8 +336,10 @@ def test_on_message_always_answers_dms_and_configured_channels(tmp_path, monkeyp
         session.add(settings)
         session.commit()
     
+    bot_user = SimpleNamespace(id=1)
     bot = object.__new__(ChlorideBot)
-    bot._connection = SimpleNamespace(user=SimpleNamespace(id=1))
+    bot._connection = SimpleNamespace(user=bot_user)
+    bot.user = bot_user
     bot.engine = engine
     bot.config = _config(DISCORD_PREFIX='--')
     bot._setup_warned_channels = set()
@@ -333,6 +347,7 @@ def test_on_message_always_answers_dms_and_configured_channels(tmp_path, monkeyp
     bot._wait_for_rate_slot = AsyncMock()
     bot._handle_message = AsyncMock()
     bot._author_still_allowed = lambda author: True
+    bot._is_reply2bot = AsyncMock(return_value=False)
     monkeypatch.setattr('chloride.bot.moderation.is_blocked', lambda engine, user_id: (False, None))
     author = SimpleNamespace(id=42, bot=False)
     dm = SimpleNamespace(author=author, guild=None, channel=SimpleNamespace(id=8))

@@ -92,6 +92,7 @@ def test_separate_image_host_does_not_receive_main_api_key(monkeypatch):
             assert headers == {}
             return Response()
 
+    integrations._reset_image_client()  # Reset shared client before monkeypatching
     monkeypatch.setattr(integrations.httpx, 'AsyncClient', lambda **kwargs: Client())
     config = Config(
         AI_MODEL_NAME='test:model',
@@ -133,6 +134,7 @@ def test_edit_image_uses_multipart_and_validates_output(monkeypatch):
             assert files['image'] == ('source.png', source, 'image/png')
             return Response()
 
+    integrations._reset_image_client()  # Reset shared client before monkeypatching
     monkeypatch.setattr(integrations.httpx, 'AsyncClient', lambda **kwargs: Client())
     config = Config(
         AI_MODEL_NAME='test:model',
@@ -153,7 +155,8 @@ def test_validate_browser_url_rejects_local_addresses():
     with pytest.raises(ValueError, match="Local addresses"):
         integrations._validate_browser_url("http://localhost/test")
     
-    with pytest.raises(ValueError, match="Local addresses"):
+    # IP addresses get a different error message
+    with pytest.raises(ValueError, match="Private or local"):
         integrations._validate_browser_url("http://127.0.0.1/test")
     
     # Should reject .local domains

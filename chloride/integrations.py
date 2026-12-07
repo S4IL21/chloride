@@ -29,9 +29,15 @@ _image_client: Optional[httpx.AsyncClient] = None
 async def _get_image_client() -> httpx.AsyncClient:
     """Get or create a shared httpx client for image generation."""
     global _image_client
-    if _image_client is None or _image_client.is_closed:
+    if _image_client is None or getattr(_image_client, 'is_closed', True):
         _image_client = httpx.AsyncClient(timeout=120, follow_redirects=False)
     return _image_client
+
+
+def _reset_image_client():
+    """Reset the shared image client (for testing)."""
+    global _image_client
+    _image_client = None
 
 
 async def search_web(query: str, limit: int = 5) -> list[dict[str, str]]:
@@ -318,8 +324,8 @@ def _validate_browser_url(url: str) -> str:
     if len(url) > 2000:
         raise ValueError("URL is too long.")
     
-    # Add scheme if missing
-    if not url.startswith(('http://', 'https://')):
+    # Add scheme if missing, but only if no scheme present
+    if '://' not in url:
         url = 'https://' + url
     
     parsed = urlparse(url)
