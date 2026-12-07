@@ -94,7 +94,7 @@ def test_visible_history_combines_channel_server_and_personal_scopes(tmp_path):
 
 
 def test_init_db_migrates_legacy_guildsettings(tmp_path):
-    """GuildSettings should be migrated to include new v4 columns."""
+    """GuildSettings should be migrated to include new columns and migrate always_reply to multi-channel."""
     uri = f"sqlite:///{tmp_path / 'legacy-gs.db'}"
     legacy = create_engine(uri)
     with legacy.begin() as connection:
@@ -114,14 +114,13 @@ def test_init_db_migrates_legacy_guildsettings(tmp_path):
     # Check that new columns exist
     assert 'setup_complete' in columns
     assert 'public_role_id' in columns
-    assert 'bot_channel_ids' in columns
-    assert 'language' in columns
-    assert 'show_typing' in columns
+    assert 'always_reply_channel_ids' in columns  # New multi-channel column
+    assert 'log_channel_id' in columns
     
-    # Check that existing data is preserved
+    # Check that existing data is migrated to multi-channel format
     with engine.connect() as connection:
         row = connection.execute(text(
-            "SELECT guild_id, always_reply_channel_id FROM guildsettings WHERE guild_id = 123"
+            "SELECT guild_id, always_reply_channel_ids FROM guildsettings WHERE guild_id = 123"
         )).one()
     assert row.guild_id == 123
-    assert row.always_reply_channel_id == 456
+    assert row.always_reply_channel_ids == '[456]'  # Migrated to JSON array

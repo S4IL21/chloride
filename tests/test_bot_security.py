@@ -284,6 +284,7 @@ def test_global_admin_reset_deletes_only_current_channel(tmp_path, monkeypatch):
 
 
 def test_always_reply_configuration_is_persisted(tmp_path, monkeypatch):
+    import json
     engine = init_db(f"sqlite:///{tmp_path / 'bot.db'}")
     bot = ChlorideBot(_config(), SimpleNamespace(), 'test:model', engine, intents=discord.Intents.none())
     bot._ephemeral = AsyncMock()
@@ -299,6 +300,7 @@ def test_always_reply_configuration_is_persisted(tmp_path, monkeypatch):
     interaction = SimpleNamespace(
         guild=guild,
         channel=channel,
+        guild_id=10,
         user=SimpleNamespace(id=42, roles=[], guild=guild, guild_permissions=SimpleNamespace(administrator=True)),
     )
     monkeypatch.setattr('chloride.bot.moderation.is_blocked', lambda engine, user_id: (False, None))
@@ -307,20 +309,30 @@ def test_always_reply_configuration_is_persisted(tmp_path, monkeypatch):
 
     with Session(engine) as session:
         settings = session.get(GuildSettings, 10)
-    assert settings.always_reply_channel_id == 5
-    assert bot.always_reply_channels == {10: 5}
+    # Now uses multi-channel format
+    assert settings.always_reply_channel_ids == json.dumps([5])
     asyncio.run(bot.close())
 
 
-def test_on_message_always_answers_dms_and_configured_channels(monkeypatch):
+def test_on_message_always_answers_dms_and_configured_channels(tmp_path, monkeypatch):
+    import json
+    engine = init_db(f"sqlite:///{tmp_path / 'bot.db'}")
+    
+    # Set up guild settings with always-reply channel
+    with Session(engine) as session:
+        settings = GuildSettings(guild_id=10, setup_complete=True, always_reply_channel_ids=json.dumps([5]))
+        session.add(settings)
+        session.commit()
+    
     bot = object.__new__(ChlorideBot)
     bot._connection = SimpleNamespace(user=SimpleNamespace(id=1))
-    bot.engine = object()
+    bot.engine = engine
     bot.config = _config(DISCORD_PREFIX='--')
-    bot.always_reply_channels = {10: 5}
+    bot._setup_warned_channels = set()
     bot._may_chat = lambda author: (True, Tier())
     bot._wait_for_rate_slot = AsyncMock()
     bot._handle_message = AsyncMock()
+    bot._author_still_allowed = lambda author: True
     monkeypatch.setattr('chloride.bot.moderation.is_blocked', lambda engine, user_id: (False, None))
     author = SimpleNamespace(id=42, bot=False)
     dm = SimpleNamespace(author=author, guild=None, channel=SimpleNamespace(id=8))
