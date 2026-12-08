@@ -342,11 +342,15 @@ class ChlorideBot(discord.Client):
                 return await self._ephemeral(interaction, "This channel is unavailable.")
 
             # Show who asked publicly, then respond
-            await interaction.response.send_message(
-                f"{interaction.user.mention} asked:",
-                allowed_mentions=discord.AllowedMentions(users=True),
-            )
-            original = await interaction.original_response()
+            try:
+                await interaction.response.send_message(
+                    f"{interaction.user.mention} asked:",
+                )
+                original = await interaction.original_response()
+            except discord.HTTPException as e:
+                logger.error("Failed to send ask header: %s", e)
+                return await interaction.response.send_message("Failed to process request.", ephemeral=True)
+            
             await self._respond_in_channel(
                 interaction.channel,
                 [f"{interaction.user.display_name} asked: {prompt}"],
