@@ -103,14 +103,18 @@ class PublicRoleSelect(ui.Select):
             ),
         ]
         
-        # Add up to 24 more roles (Discord limit is 25 options)
-        for role in sorted(guild.roles[1:], key=lambda r: r.position, reverse=True)[:24]:
-            if not role.is_bot_managed() and not role.is_integration():
-                options.append(discord.SelectOption(
-                    value=str(role.id),
-                    label=f"@{role.name}"[:100],
-                    description=f"{role.member_count or 0} members" if hasattr(role, 'member_count') else None,
-                ))
+        # Filter out bot-managed and integration roles, then take up to 24 (Discord limit is 25 options)
+        valid_roles = [
+            role for role in guild.roles[1:]  # Skip @everyone (index 0)
+            if not role.is_bot_managed() and not role.is_integration()
+        ]
+        # Sort by position (highest first) and take top 24
+        for role in sorted(valid_roles, key=lambda r: r.position, reverse=True)[:24]:
+            options.append(discord.SelectOption(
+                value=str(role.id),
+                label=f"@{role.name}"[:100],
+                description=f"{len(role.members)} members" if hasattr(role, 'members') else None,
+            ))
         
         super().__init__(
             placeholder="Select a role...",

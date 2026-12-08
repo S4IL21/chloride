@@ -10,7 +10,7 @@ from .utils import now
 import logging
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 adapter = TypeAdapter(ModelMessage)
 
@@ -168,6 +168,36 @@ def _migrate_schema(engine):
                     "WHERE always_reply_channel_id IS NOT NULL"
                 ))
             logger.info("Migrated guild settings to v6 schema (multi-channel always-reply)")
+
+        # v7: Remove old columns that are no longer in the model by recreating the table
+        # This is needed because SQLite doesn't support DROP COLUMN in older versions
+        # and we can't insert new rows when old NOT NULL columns exist
+        if version is not None and version < 7:
+            # Check if we have old columns that need to be removed
+            if 'language' in gs_columns or 'show_typing' in gs_columns:
+                connection.execute(text("""
+                    CREATE TABLE guildsettings_new (
+                        guild_id BIGINT PRIMARY KEY,
+                        setup_complete BOOLEAN DEFAULT 0,
+                        public_role_id BIGINT,
+                        always_reply_channel_ids TEXT,
+                        log_channel_id BIGINT,
+                        welcome_channel_id BIGINT,
+                        welcome_message TEXT,
+                        goodbye_message TEXT
+                    )
+                """))
+                connection.execute(text("""
+                    INSERT INTO guildsettings_new 
+                    (guild_id, setup_complete, public_role_id, always_reply_channel_ids, 
+                     log_channel_id, welcome_channel_id, welcome_message, goodbye_message)
+                    SELECT guild_id, setup_complete, public_role_id, always_reply_channel_ids,
+                           log_channel_id, welcome_channel_id, welcome_message, goodbye_message
+                    FROM guildsettings
+                """))
+                connection.execute(text("DROP TABLE guildsettings"))
+                connection.execute(text("ALTER TABLE guildsettings_new RENAME TO guildsettings"))
+                logger.info("Migrated guild settings to v7 schema (removed deprecated columns)")
 
         if version is None:
             connection.execute(text(
