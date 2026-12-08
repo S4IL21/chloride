@@ -345,12 +345,11 @@ class ChlorideBot(discord.Client):
             await interaction.response.defer(ephemeral=True)
             # Send header showing who asked (no raw prompt to avoid bypass)
             header_msg = await interaction.channel.send(
-                f"-# {interaction.user.mention} used `/ask`",
-                allowed_mentions=discord.AllowedMentions.none(),
+                f"**{interaction.user.display_name}** used `/ask`"
             )
             await self._respond_in_channel(
                 interaction.channel,
-                [f"{interaction.user.display_name} used /ask: {prompt}"],
+                [f"{interaction.user.display_name} asked: {prompt}"],
                 tier=tier,
                 author=interaction.user,
                 message=header_msg,
@@ -359,7 +358,6 @@ class ChlorideBot(discord.Client):
             await interaction.followup.send(
                 "✓",
                 ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
             )
 
         @self.tree.command(name='search', description='Search the internet without invoking the assistant.')
