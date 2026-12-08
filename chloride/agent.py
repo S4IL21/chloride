@@ -1684,28 +1684,115 @@ async def generate_image(
     return "Image generated and attached."
 
 
+def _image_attachment(message: discord.Message):
+    return next(
+        (
+            item for item in getattr(message, 'attachments', [])
+            if (getattr(item, 'content_type', None) or '').startswith('image/')
+        ),
+        None,
+    )
+
+
+def _embed_image_url(message: discord.Message) -> Optional[str]:
+    for embed in getattr(message, 'embeds', []):
+        image = getattr(embed, 'image', None)
+        if getattr(image, 'url', None):
+            return image.url
+        thumbnail = getattr(embed, 'thumbnail', None)
+        if getattr(thumbnail, 'url', None):
+            return thumbnail.url
+    return None
+
+
+async def _message_by_id(ctx: RunContext[Deps], message_id: int) -> Optional[discord.Message]:
+    current = ctx.deps.message
+    if current is not None and current.id == message_id:
+        return current
+    reference = getattr(current, 'reference', None)
+    resolved = getattr(reference, 'resolved', None)
+    if isinstance(resolved, discord.Message) and resolved.id == message_id:
+        return resolved
+    channel = getattr(current, 'channel', None)
+    if channel is None:
+        return None
+    try:
+        return await channel.fetch_message(message_id)
+    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+        return None
+
+
+async def _image_source_for_edit(
+    ctx: RunContext[Deps],
+    source: Optional[str],
+) -> tuple[bytes, str] | str:
+    """Resolve an image from a URL, message ID, reply, or the invoking message."""
+    message = ctx.deps.message
+    target = (source or '').strip()
+    attachment = None
+    url = None
+
+    if not target and message is not None:
+        reference = getattr(message, 'reference', None)
+        resolved = getattr(reference, 'resolved', None)
+        if isinstance(resolved, discord.Message):
+            attachment = _image_attachment(resolved)
+            url = None if attachment else _embed_image_url(resolved)
+        if attachment is None and url is None:
+            attachment = _image_attachment(message)
+            url = None if attachment else _embed_image_url(message)
+    elif target.isdigit():
+        referenced = await _message_by_id(ctx, int(target))
+        if referenced is None:
+            return "Could not find that Discord message in this channel."
+        attachment = _image_attachment(referenced)
+        url = None if attachment else _embed_image_url(referenced)
+        if attachment is None and url is None:
+            return "That message does not contain an image."
+    elif target.startswith(('http://', 'https://')):
+        url = target
+    else:
+        return "Pass an image URL or a Discord message ID. Leave it empty to use the replied-to message or the invoking message."
+
+    if attachment is not None:
+        if attachment.size > integrations.MAX_IMAGE_BYTES:
+            return f"The input image exceeds the {integrations.MAX_IMAGE_BYTES // (1024 * 1024)} MiB limit."
+        return await attachment.read(use_cached=True), attachment.filename or 'image.png'
+
+    if not url:
+        return "No image was found. Attach one, reply to one, or pass its URL or Discord message ID."
+    data, media_type = await _download_for_analysis(url)
+    if not media_type.startswith('image/'):
+        return "The URL did not return an image."
+    if len(data) > integrations.MAX_IMAGE_BYTES:
+        return f"The input image exceeds the {integrations.MAX_IMAGE_BYTES // (1024 * 1024)} MiB limit."
+    filename = Path(urlparse(url).path).name or 'image.png'
+    return data, filename
+
+
 @agent.tool()
 async def edit_image(
     ctx: RunContext[Deps],
     prompt: str,
+    source: Optional[str] = None,
     size: Literal['1024x1024', '1536x1024', '1024x1536'] = '1024x1024',
 ) -> str:
-    """Edit the first image (PNG, JPEG, WebP, or GIF) attached to the invoking message."""
-    message = ctx.deps.message
-    attachment = next(
-        (item for item in getattr(message, 'attachments', []) if (item.content_type or '').startswith('image/')),
-        None,
-    )
-    if attachment is None:
-        return "Attach an image (PNG, JPEG, WebP, or GIF) to the message you want me to edit."
-    if attachment.size > integrations.MAX_IMAGE_BYTES:
-        return f"The input image exceeds the {integrations.MAX_IMAGE_BYTES // (1024 * 1024)} MiB limit."
+    """
+    Edit an image and attach the result.
+
+    `source` can be an HTTP(S) image URL or a Discord message ID. Leave it empty
+    to use an image on the replied-to message, then the invoking message. Message
+    images may be attachments or embeds.
+    """
     if len(ctx.deps.attached_files) + len(ctx.deps.generated_files) >= ATTACHMENT_MAX_COUNT:
         return f"Attachment limit ({ATTACHMENT_MAX_COUNT}) reached."
     try:
-        source = await attachment.read(use_cached=True)
+        resolved = await _image_source_for_edit(ctx, source)
+        if isinstance(resolved, str):
+            return resolved
+        image, filename = resolved
         data, extension = await integrations.edit_image(
-            ctx.deps.config, prompt, source, attachment.filename, size,
+            ctx.deps.config, prompt, image, filename, size,
         )
     except (ValueError, httpx.HTTPError, discord.HTTPException) as exc:
         logger.warning("Image editing failed for user %s: %s", ctx.deps.author_id, exc)
