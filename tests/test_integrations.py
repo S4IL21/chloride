@@ -34,11 +34,10 @@ def test_generate_image_accepts_bounded_png(monkeypatch):
         async def __aexit__(self, *args):
             return None
 
-        def raise_for_status(self):
-            return None
+        is_success = True
 
-        async def aiter_bytes(self):
-            yield ('{"data":[{"b64_json":"' + base64.b64encode(png).decode() + '"}]}').encode()
+        async def aread(self):
+            return ('{"data":[{"b64_json":"' + base64.b64encode(png).decode() + '"}]}').encode()
 
     class Client:
         async def __aenter__(self):
@@ -49,7 +48,7 @@ def test_generate_image_accepts_bounded_png(monkeypatch):
 
         def stream(self, method, url, headers, json):
             assert url == 'https://images.example/v1/images/generations'
-            assert json['response_format'] == 'b64_json'
+            assert 'response_format' not in json
             return Response()
 
     monkeypatch.setattr(integrations.httpx, 'AsyncClient', lambda **kwargs: Client())
@@ -75,11 +74,10 @@ def test_separate_image_host_does_not_receive_main_api_key(monkeypatch):
         async def __aexit__(self, *args):
             return None
 
-        def raise_for_status(self):
-            return None
+        is_success = True
 
-        async def aiter_bytes(self):
-            yield ('{"data":[{"b64_json":"' + base64.b64encode(png).decode() + '"}]}').encode()
+        async def aread(self):
+            return ('{"data":[{"b64_json":"' + base64.b64encode(png).decode() + '"}]}').encode()
 
     class Client:
         async def __aenter__(self):
@@ -114,11 +112,10 @@ def test_edit_image_uses_multipart_and_validates_output(monkeypatch):
         async def __aexit__(self, *args):
             return None
 
-        def raise_for_status(self):
-            return None
+        is_success = True
 
-        async def aiter_bytes(self):
-            yield ('{"data":[{"b64_json":"' + base64.b64encode(edited).decode() + '"}]}').encode()
+        async def aread(self):
+            return ('{"data":[{"b64_json":"' + base64.b64encode(edited).decode() + '"}]}').encode()
 
     class Client:
         async def __aenter__(self):

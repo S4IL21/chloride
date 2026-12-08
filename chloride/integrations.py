@@ -142,6 +142,14 @@ async def search_web(query: str, limit: int = 5) -> list[dict[str, str]]:
     return cleaned
 
 
+def _provider_error(response: httpx.Response, body: bytes) -> None:
+    detail = body.decode('utf-8', errors='replace').strip().replace('\n', ' ')
+    message = f"Image provider returned {response.status_code}"
+    if detail:
+        message += f": {detail[:500]}"
+    raise ValueError(message)
+
+
 def _image_extension(data: bytes) -> str:
     if data.startswith(b'\x89PNG\r\n\x1a\n'):
         return 'png'
@@ -175,24 +183,20 @@ async def generate_image(config: Config, prompt: str, size: str = '1024x1024') -
         'prompt': prompt,
         'n': 1,
         'size': size,
-        'response_format': 'b64_json',
     }
     client = await _get_image_client()
     async with client.stream(
         'POST', f"{base_url.rstrip('/')}/images/generations", headers=headers, json=payload,
     ) as response:
-        response.raise_for_status()
-        chunks = []
-        total = 0
-        async for chunk in response.aiter_bytes():
-            total += len(chunk)
-            if total > MAX_IMAGE_RESPONSE_BYTES:
-                raise ValueError("The image provider response exceeds the upload limit.")
-            chunks.append(chunk)
+        body = await response.aread()
+        if len(body) > MAX_IMAGE_RESPONSE_BYTES:
+            raise ValueError("The image provider response exceeds the upload limit.")
+        if not response.is_success:
+            _provider_error(response, body)
     try:
-        encoded = json.loads(b''.join(chunks))['data'][0]['b64_json']
+        encoded = json.loads(body)['data'][0]['b64_json']
         data = base64.b64decode(encoded, validate=True)
-    except (KeyError, IndexError, TypeError, ValueError, binascii.Error) as exc:
+    except (KeyError, IndexError, TypeError, ValueError, binascii.Error, json.JSONDecodeError) as exc:
         raise ValueError("The image provider did not return base64 image data.") from exc
     if not data or len(data) > MAX_IMAGE_BYTES:
         raise ValueError(f"Generated image exceeds the {MAX_IMAGE_BYTES // (1024 * 1024)} MiB upload limit.")
@@ -231,7 +235,6 @@ async def edit_image(
         'prompt': prompt,
         'n': '1',
         'size': size,
-        'response_format': 'b64_json',
     }
     media_type = {'png': 'image/png', 'jpg': 'image/jpeg', 'webp': 'image/webp'}[extension]
     client = await _get_image_client()
@@ -242,18 +245,15 @@ async def edit_image(
         data=fields,
         files={'image': (filename, image, media_type)},
     ) as response:
-        response.raise_for_status()
-        chunks = []
-        total = 0
-        async for chunk in response.aiter_bytes():
-            total += len(chunk)
-            if total > MAX_IMAGE_RESPONSE_BYTES:
-                raise ValueError("The image provider response exceeds the upload limit.")
-            chunks.append(chunk)
+        body = await response.aread()
+        if len(body) > MAX_IMAGE_RESPONSE_BYTES:
+            raise ValueError("The image provider response exceeds the upload limit.")
+        if not response.is_success:
+            _provider_error(response, body)
     try:
-        encoded = json.loads(b''.join(chunks))['data'][0]['b64_json']
+        encoded = json.loads(body)['data'][0]['b64_json']
         data = base64.b64decode(encoded, validate=True)
-    except (KeyError, IndexError, TypeError, ValueError, binascii.Error) as exc:
+    except (KeyError, IndexError, TypeError, ValueError, binascii.Error, json.JSONDecodeError) as exc:
         raise ValueError("The image provider did not return base64 image data.") from exc
     if not data or len(data) > MAX_IMAGE_BYTES:
         raise ValueError(f"Edited image exceeds the {MAX_IMAGE_BYTES // (1024 * 1024)} MiB upload limit.")
