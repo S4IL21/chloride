@@ -1,9 +1,10 @@
+import sqlite3
 from datetime import datetime, timezone
 
 from sqlalchemy import create_engine, inspect, text
 from sqlmodel import Session
 
-from chloride.history import Message, SCHEMA_VERSION, init_db, visible_history_statement
+from chloride.history import Message, SCHEMA_VERSION, init_db, repair_sqlite_database, visible_history_statement
 
 
 def test_init_db_is_idempotent(tmp_path):
@@ -158,3 +159,34 @@ def test_init_db_drops_legacy_not_null_columns(tmp_path):
             "SELECT setup_complete FROM guildsettings WHERE guild_id = 123"
         )).scalar_one()
     assert bool(setup_complete) is True
+
+
+def test_repair_sqlite_database_removes_legacy_language_column(tmp_path):
+    db_path = tmp_path / 'live.db'
+    connection = sqlite3.connect(db_path)
+    connection.execute(
+        "CREATE TABLE guildsettings ("
+        "guild_id INTEGER PRIMARY KEY, setup_complete BOOLEAN, "
+        "language VARCHAR NOT NULL, always_reply_channel_id INTEGER)"
+    )
+    connection.execute(
+        "INSERT INTO guildsettings VALUES (123, 1, 'en', 456)"
+    )
+    connection.commit()
+    connection.close()
+
+    assert repair_sqlite_database(str(db_path)) is True
+
+    connection = sqlite3.connect(db_path)
+    columns = [row[1] for row in connection.execute("PRAGMA table_info(guildsettings)")]
+    row = connection.execute(
+        "SELECT setup_complete, always_reply_channel_ids FROM guildsettings WHERE guild_id = 123"
+    ).one()
+    connection.execute(
+        "INSERT INTO guildsettings (guild_id, setup_complete) VALUES (1040938850765246487, 0)"
+    )
+    connection.commit()
+    connection.close()
+
+    assert 'language' not in columns
+    assert row == (1, '[456]')

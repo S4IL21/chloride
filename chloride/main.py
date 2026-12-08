@@ -201,6 +201,36 @@ def clear(path: Path = typer.Argument(Path('.'))):
         logger.info("Workspace cleared.")
 
 
+@app.command(name='repair-db')
+def repair_db(path: Path = typer.Argument(Path('.'))):
+    """Repair a live workspace database without importing the running package."""
+    workspace = path.resolve()
+    os.chdir(workspace)
+
+    config = load_config()
+    from urllib.parse import unquote, urlparse
+
+    parsed = urlparse(config.DB_PATH)
+    if parsed.scheme != 'sqlite':
+        logger.error("repair-db only supports SQLite databases.")
+        raise typer.Exit(1)
+
+    db_path = Path(unquote(parsed.path))
+    if not parsed.path.startswith('/'):
+        db_path = workspace / unquote(parsed.path.lstrip('/'))
+    if not db_path.is_file():
+        logger.error("Database does not exist: %s", db_path)
+        raise typer.Exit(1)
+
+    from .history import repair_sqlite_database
+
+    changed = repair_sqlite_database(str(db_path))
+    if changed:
+        logger.info("Removed deprecated guild settings columns from %s", db_path)
+    else:
+        logger.info("No deprecated guild settings columns found in %s", db_path)
+
+
 @app.command()
 def run(path: Path = typer.Argument(Path('.'))):
     os.chdir(path.resolve())

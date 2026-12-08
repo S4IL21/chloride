@@ -115,6 +115,85 @@ def _rebuild_guildsettings(connection):
     connection.execute(text("ALTER TABLE guildsettings_new RENAME TO guildsettings"))
 
 
+def repair_sqlite_database(db_path: str) -> bool:
+    """Remove deprecated NOT NULL columns from a live SQLite database.
+
+    This uses only the standard library so it can repair a database even when
+    the installed Chloride package is older than this source checkout.
+    """
+    import sqlite3
+    from pathlib import Path
+
+    path = Path(db_path)
+    if not path.is_file():
+        raise FileNotFoundError(path)
+
+    connection = sqlite3.connect(path)
+    try:
+        tables = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        if 'guildsettings' not in tables:
+            return False
+
+        columns = [
+            row[1]
+            for row in connection.execute("PRAGMA table_info(guildsettings)")
+        ]
+        deprecated = {
+            'language', 'prefix', 'rate_limit', 'bot_channel_ids', 'disabled_commands',
+            'auto_mod_enabled', 'history_retention_days', 'embed_responses', 'show_typing',
+            'delete_command_messages', 'always_reply_channel_id', 'interactive_buttons',
+        }
+        if not deprecated.intersection(columns):
+            return False
+
+        existing = set(columns)
+        selected = [
+            column if column in existing else f"NULL AS {column}"
+            for column in _GUILDSETTINGS_COLUMNS
+        ]
+        if 'always_reply_channel_ids' not in existing and 'always_reply_channel_id' in existing:
+            selected[_GUILDSETTINGS_COLUMNS.index('always_reply_channel_ids')] = (
+                "CASE WHEN always_reply_channel_id IS NULL THEN NULL "
+                "ELSE '[' || always_reply_channel_id || ']' END"
+            )
+
+        connection.execute("BEGIN")
+        connection.execute("DROP TABLE IF EXISTS guildsettings_new")
+        connection.execute("""
+            CREATE TABLE guildsettings_new (
+                guild_id BIGINT PRIMARY KEY,
+                setup_complete BOOLEAN DEFAULT 0,
+                public_role_id BIGINT,
+                always_reply_channel_ids TEXT,
+                log_channel_id BIGINT,
+                welcome_channel_id BIGINT,
+                welcome_message TEXT,
+                goodbye_message TEXT
+            )
+        """)
+        connection.execute(
+            "INSERT INTO guildsettings_new ("
+            + ", ".join(_GUILDSETTINGS_COLUMNS)
+            + ") SELECT "
+            + ", ".join(selected)
+            + " FROM guildsettings"
+        )
+        connection.execute("DROP TABLE guildsettings")
+        connection.execute("ALTER TABLE guildsettings_new RENAME TO guildsettings")
+        connection.commit()
+        return True
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
 def init_db(db_uri: str):
     logger.debug("Creating database engine @ %s", db_uri)
     engine = create_engine(db_uri)
