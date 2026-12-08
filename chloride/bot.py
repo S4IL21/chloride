@@ -305,23 +305,22 @@ class ChlorideBot(discord.Client):
             if self._rate_limited(interaction.user.id, tier, interaction.guild_id):
                 return await self._ephemeral(interaction, "You are being rate limited. Try again shortly.")
 
-            await interaction.response.defer(thinking=True, ephemeral=True)
+            # Show who triggered it publicly
+            await interaction.response.send_message(
+                f"{interaction.user.mention} asked about this message:",
+                allowed_mentions=discord.AllowedMentions(users=True),
+            )
             selected_other_user = message.author.id != interaction.user.id
             if selected_other_user:
                 tier = self._context_menu_tier(tier)
             await self._handle_message(
                 message,
-                [f"Triggered by {interaction.user.mention}"],
+                [f"Triggered by {interaction.user.display_name}"],
                 tier=tier,
                 author=interaction.user,
                 allow_capabilities=not selected_other_user,
                 allow_guild_admin_tools=not selected_other_user,
                 tool_allowlist=frozenset(CONTEXT_MENU_SAFE_TOOLS) if selected_other_user else None,
-            )
-            await interaction.followup.send(
-                "I have responded in chat!",
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
             )
 
         @self.tree.command(name='ask', description='Ask the assistant in the current channel.')
@@ -342,22 +341,19 @@ class ChlorideBot(discord.Client):
             if interaction.channel is None:
                 return await self._ephemeral(interaction, "This channel is unavailable.")
 
-            await interaction.response.defer(ephemeral=True)
-            # Send header showing who asked (no raw prompt to avoid bypass)
-            header_msg = await interaction.channel.send(
-                f"**{interaction.user.display_name}** used `/ask`"
+            # Show who asked publicly, then respond
+            await interaction.response.send_message(
+                f"{interaction.user.mention} asked:",
+                allowed_mentions=discord.AllowedMentions(users=True),
             )
+            original = await interaction.original_response()
             await self._respond_in_channel(
                 interaction.channel,
                 [f"{interaction.user.display_name} asked: {prompt}"],
                 tier=tier,
                 author=interaction.user,
-                message=header_msg,
+                message=original,
                 footer=False,
-            )
-            await interaction.followup.send(
-                "✓",
-                ephemeral=True,
             )
 
         @self.tree.command(name='search', description='Search the internet without invoking the assistant.')
