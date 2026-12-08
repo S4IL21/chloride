@@ -342,19 +342,16 @@ class ChlorideBot(discord.Client):
             if interaction.channel is None:
                 return await self._ephemeral(interaction, "This channel is unavailable.")
 
-            await interaction.response.defer(ephemeral=True)
-            # Send visible message showing who asked
-            question_msg = await interaction.channel.send(
-                f"**{interaction.user.display_name}** asked:\n>>> {prompt}",
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            await self._handle_message(
-                question_msg,
+            await interaction.response.defer(thinking=True)
+            await self._respond_in_channel(
+                interaction.channel,
+                [f"{interaction.user.display_name} used /ask: {prompt}"],
                 tier=tier,
                 author=interaction.user,
+                footer=False,
             )
             await interaction.followup.send(
-                "Done!",
+                "✓",
                 ephemeral=True,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
