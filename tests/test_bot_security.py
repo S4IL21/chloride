@@ -328,7 +328,7 @@ def test_always_reply_configuration_is_persisted(tmp_path, monkeypatch):
 
 def test_on_message_warns_every_time_before_setup(tmp_path, monkeypatch):
     engine = init_db(f"sqlite:///{tmp_path / 'setup-warning.db'}")
-    bot_user = SimpleNamespace(id=1)
+    bot_user = SimpleNamespace(id=1, display_name="TestBot")
     bot = object.__new__(ChlorideBot)
     bot._connection = SimpleNamespace(user=bot_user)
     bot.engine = engine
