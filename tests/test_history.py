@@ -181,7 +181,7 @@ def test_repair_sqlite_database_removes_legacy_language_column(tmp_path):
     columns = [row[1] for row in connection.execute("PRAGMA table_info(guildsettings)")]
     row = connection.execute(
         "SELECT setup_complete, always_reply_channel_ids FROM guildsettings WHERE guild_id = 123"
-    ).one()
+    ).fetchone()
     connection.execute(
         "INSERT INTO guildsettings (guild_id, setup_complete) VALUES (1040938850765246487, 0)"
     )
