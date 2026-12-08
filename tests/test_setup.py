@@ -12,6 +12,7 @@ from chloride.setup import (
     SettingsView,
     get_guild_settings,
     is_always_reply_channel,
+    is_setup_complete,
 )
 
 
@@ -41,6 +42,18 @@ def test_defaults_has_expected_keys():
         'goodbye_message',
     }
     assert set(DEFAULTS.keys()) == expected_keys
+
+
+def test_setup_complete_is_false_until_saved(tmp_path):
+    engine = init_db(f"sqlite:///{tmp_path / 'setup.db'}")
+
+    assert is_setup_complete(engine, 123456789) is False
+
+    with Session(engine) as session:
+        session.add(GuildSettings(guild_id=123456789, setup_complete=True))
+        session.commit()
+
+    assert is_setup_complete(engine, 123456789) is True
 
 
 def test_get_guild_settings_creates_defaults(tmp_path):

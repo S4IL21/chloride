@@ -516,6 +516,21 @@ class RunSetupButton(ui.Button):
         await interaction.response.edit_message(embed=wizard.build_embed(), view=wizard)
 
 
+def is_setup_complete(engine, guild_id: int) -> bool:
+    """Return whether a server finished setup.
+
+    A lookup error fails closed. An unconfigured or unreadable server must not
+    receive a normal response.
+    """
+    try:
+        with Session(engine) as session:
+            settings = session.get(GuildSettings, guild_id)
+            return bool(settings and settings.setup_complete)
+    except Exception:
+        logger.exception("Failed to read setup state for guild %s", guild_id)
+        return False
+
+
 def get_guild_settings(engine, guild_id: int) -> GuildSettings:
     """Get settings for a guild, creating defaults if needed."""
     with Session(engine) as session:

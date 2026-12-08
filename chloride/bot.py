@@ -1301,13 +1301,8 @@ class ChlorideBot(discord.Client):
 
     async def _require_setup(self, interaction: discord.Interaction) -> bool:
         """Check if setup is required. Returns True if setup is NOT complete (command should abort)."""
-        if interaction.guild is None:
-            return False  # DMs don't require setup
-        
-        with Session(self.engine) as session:
-            settings = session.get(GuildSettings, interaction.guild.id)
-            if settings and settings.setup_complete:
-                return False  # Setup complete, continue
+        if interaction.guild is None or setup.is_setup_complete(self.engine, interaction.guild.id):
+            return False
         
         # Setup required
         await self._ephemeral(
@@ -1509,13 +1504,17 @@ class ChlorideBot(discord.Client):
         return '\n'.join(lines)
 
     async def _is_reply2bot(self, message: discord.Message) -> bool:
-        if not message.reference or not message.reference.message_id:
+        reference = getattr(message, 'reference', None)
+        if reference is None or not getattr(reference, 'message_id', None) or self.user is None:
             return False
-        ref = message.reference.resolved
-        if ref is None:
-            try: ref = await message.channel.fetch_message(message.reference.message_id)
-            except Exception: ref = None
-        return bool(ref and isinstance(ref, discord.Message) and ref.author.id == self.user.id)
+        resolved = getattr(reference, 'resolved', None)
+        if isinstance(resolved, discord.Message):
+            return resolved.author.id == self.user.id
+        try:
+            resolved = await message.channel.fetch_message(reference.message_id)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException, AttributeError):
+            return False
+        return isinstance(resolved, discord.Message) and resolved.author.id == self.user.id
 
     def _remove_prefix(self, content: str) -> str:
         """Remove any matching prefix from the message content."""
@@ -1727,6 +1726,39 @@ class ChlorideBot(discord.Client):
 
 
 
+    def _message_mentions_bot(self, message: discord.Message) -> bool:
+        if self.user is None:
+            return False
+        if any(getattr(user, 'id', None) == self.user.id for user in message.mentions):
+            return True
+        # Discord can omit the resolved user from message.mentions. The raw mention
+        # in the content is still authoritative.
+        return f'<@{self.user.id}>' in message.content or f'<@!{self.user.id}>' in message.content
+
+    async def _message_addresses_bot(self, message: discord.Message) -> bool:
+        if message.guild is None:
+            return True
+        content = message.content or ''
+        if self._message_mentions_bot(message) or content.startswith(self.config.prefixes):
+            return True
+        if await self._is_reply2bot(message):
+            return True
+        return setup.is_always_reply_channel(self.engine, message.guild.id, message.channel.id)
+
+    async def _send_setup_required(self, message: discord.Message):
+        bot_name = self.user.display_name if self.user else "the bot"
+        embed = discord.Embed(
+            title="⚠️ Setup Required",
+            description=(
+                f"This server hasn't been configured for {bot_name} yet!\n\n"
+                f"A server administrator needs to run **`/setup`** before {bot_name} can respond to messages.\n\n"
+                "This only takes a minute and lets you customize how the bot works in your server."
+            ),
+            color=discord.Color.orange(),
+        )
+        embed.set_footer(text="Only server administrators can run /setup")
+        await message.channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+
     async def on_message(self, message: discord.Message):
 
         # Never respond to ourselves
@@ -1737,8 +1769,7 @@ class ChlorideBot(discord.Client):
         if message.author.bot:
             if not self.config.RESPOND_TO_BOTS:
                 return
-            # Only respond to bots that explicitly mention us
-            if self.user not in message.mentions:
+            if not self._message_mentions_bot(message):
                 return
 
         blocked, reason = moderation.is_blocked(self.engine, message.author.id)
@@ -1748,42 +1779,21 @@ class ChlorideBot(discord.Client):
         if not allowed:
             return
 
-        # Check if bot is being addressed. A settings failure must not turn every
-        # channel message into a reply.
         try:
-            always_reply = bool(
-                message.guild
-                and setup.is_always_reply_channel(self.engine, message.guild.id, message.channel.id)
-            )
+            addressed = await self._message_addresses_bot(message)
         except Exception:
-            logger.exception("Failed to check always-reply for message %s", message.id)
-            always_reply = False
-        addressed = (message.guild is None) or always_reply or (self.user in message.mentions) or message.content.startswith(self.config.prefixes) or await self._is_reply2bot(message)
+            logger.exception("Failed to determine whether message %s addresses the bot", message.id)
+            addressed = self._message_mentions_bot(message) or (message.content or '').startswith(self.config.prefixes)
         if not addressed:
             return
 
-        # Check if setup has been completed for this server
-        # Only show warning when bot is actually being addressed
-        if message.guild:
-            with Session(self.engine) as session:
-                settings = session.get(GuildSettings, message.guild.id)
-                if not settings or not settings.setup_complete:
-                    bot_name = self.user.display_name if self.user else "the bot"
-                    embed = discord.Embed(
-                        title="⚠️ Setup Required",
-                        description=(
-                            f"This server hasn't been configured for {bot_name} yet!\n\n"
-                            f"A server administrator needs to run **`/setup`** before {bot_name} can respond to messages.\n\n"
-                            "This only takes a minute and lets you customize how the bot works in your server."
-                        ),
-                        color=discord.Color.orange(),
-                    )
-                    embed.set_footer(text="Only server administrators can run /setup")
-                    try:
-                        await message.channel.send(embed=embed)
-                    except discord.HTTPException:
-                        pass
-                    return
+        # Setup applies to every way the bot can be addressed in a server.
+        if message.guild and not setup.is_setup_complete(self.engine, message.guild.id):
+            try:
+                await self._send_setup_required(message)
+            except discord.HTTPException:
+                logger.warning("Could not send setup warning in channel %s", message.channel.id, exc_info=True)
+            return
 
         # Track this message as pending so edits can update it
         self.pending_messages[message.id] = message

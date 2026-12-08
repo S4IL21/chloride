@@ -326,6 +326,37 @@ def test_always_reply_configuration_is_persisted(tmp_path, monkeypatch):
     asyncio.run(bot.close())
 
 
+def test_on_message_warns_every_time_before_setup(tmp_path, monkeypatch):
+    engine = init_db(f"sqlite:///{tmp_path / 'setup-warning.db'}")
+    bot_user = SimpleNamespace(id=1)
+    bot = object.__new__(ChlorideBot)
+    bot._connection = SimpleNamespace(user=bot_user)
+    bot.engine = engine
+    bot.config = _config(DISCORD_PREFIX='--')
+    bot._may_chat = lambda author: (True, Tier())
+    bot._handle_message = AsyncMock()
+    bot._is_reply2bot = AsyncMock(return_value=False)
+    monkeypatch.setattr('chloride.bot.moderation.is_blocked', lambda engine, user_id: (False, None))
+
+    channel = SimpleNamespace(id=5, send=AsyncMock())
+    author = SimpleNamespace(id=42, bot=False)
+    ping = SimpleNamespace(
+        id=1001,
+        author=author,
+        guild=SimpleNamespace(id=10),
+        channel=channel,
+        mentions=[bot_user],
+        content=f'<@{bot_user.id}> hello',
+        reference=None,
+    )
+
+    asyncio.run(bot.on_message(ping))
+    asyncio.run(bot.on_message(ping))
+
+    assert channel.send.await_count == 2
+    assert bot._handle_message.await_count == 0
+
+
 def test_on_message_always_answers_dms_and_configured_channels(tmp_path, monkeypatch):
     import json
     engine = init_db(f"sqlite:///{tmp_path / 'bot.db'}")
