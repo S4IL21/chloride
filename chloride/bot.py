@@ -1744,11 +1744,16 @@ class ChlorideBot(discord.Client):
         if not allowed:
             return
 
-        # Check if bot is being addressed
-        always_reply = bool(
-            message.guild
-            and setup.is_always_reply_channel(self.engine, message.guild.id, message.channel.id)
-        )
+        # Check if bot is being addressed. A settings failure must not turn every
+        # channel message into a reply.
+        try:
+            always_reply = bool(
+                message.guild
+                and setup.is_always_reply_channel(self.engine, message.guild.id, message.channel.id)
+            )
+        except Exception:
+            logger.exception("Failed to check always-reply for message %s", message.id)
+            always_reply = False
         addressed = (message.guild is None) or always_reply or (self.user in message.mentions) or message.content.startswith(self.config.prefixes) or await self._is_reply2bot(message)
         if not addressed:
             return
@@ -2062,21 +2067,5 @@ class ChlorideBot(discord.Client):
                 except Exception: ...
 
     async def on_error(self, event_method: str, /, *args, **kwargs):
-        import sys
-        exc_type, exc_value, _ = sys.exc_info()
         logger.exception("Unhandled Discord event error in %s", event_method)
-        error_msg = str(exc_value) if exc_value else (exc_type.__name__ if exc_type else "Unknown error")
-        response = f"Error: {error_msg}"
-
-        if event_method == 'on_message' and args:
-            message: discord.Message = args[0]
-            
-            try:
-                await message.reply(response, allowed_mentions=discord.AllowedMentions.none())
-            except:
-                try:
-                    await message.channel.send(response, allowed_mentions=discord.AllowedMentions.none())
-                except:
-                    pass
-
         return await super().on_error(event_method, *args, **kwargs)

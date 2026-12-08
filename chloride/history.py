@@ -72,6 +72,49 @@ class GuildSettings(SQLModel, table=True):
     goodbye_message: Optional[str] = None
 
 
+_GUILDSETTINGS_COLUMNS = (
+    'guild_id',
+    'setup_complete',
+    'public_role_id',
+    'always_reply_channel_ids',
+    'log_channel_id',
+    'welcome_channel_id',
+    'welcome_message',
+    'goodbye_message',
+)
+
+
+def _rebuild_guildsettings(connection):
+    """Replace guildsettings with the current column set, preserving shared data."""
+    existing = {column['name'] for column in inspect(connection).get_columns('guildsettings')}
+    selected = [
+        column if column in existing else f"NULL AS {column}"
+        for column in _GUILDSETTINGS_COLUMNS
+    ]
+    connection.execute(text("DROP TABLE IF EXISTS guildsettings_new"))
+    connection.execute(text("""
+        CREATE TABLE guildsettings_new (
+            guild_id BIGINT PRIMARY KEY,
+            setup_complete BOOLEAN DEFAULT 0,
+            public_role_id BIGINT,
+            always_reply_channel_ids TEXT,
+            log_channel_id BIGINT,
+            welcome_channel_id BIGINT,
+            welcome_message TEXT,
+            goodbye_message TEXT
+        )
+    """))
+    connection.execute(text(
+        "INSERT INTO guildsettings_new ("
+        + ", ".join(_GUILDSETTINGS_COLUMNS)
+        + ") SELECT "
+        + ", ".join(selected)
+        + " FROM guildsettings"
+    ))
+    connection.execute(text("DROP TABLE guildsettings"))
+    connection.execute(text("ALTER TABLE guildsettings_new RENAME TO guildsettings"))
+
+
 def init_db(db_uri: str):
     logger.debug("Creating database engine @ %s", db_uri)
     engine = create_engine(db_uri)
@@ -169,29 +212,16 @@ def _migrate_schema(engine):
             'delete_command_messages', 'always_reply_channel_id', 'interactive_buttons',
         }
         if deprecated_columns & gs_columns:
-            connection.execute(text("""
-                CREATE TABLE guildsettings_new (
-                    guild_id BIGINT PRIMARY KEY,
-                    setup_complete BOOLEAN DEFAULT 0,
-                    public_role_id BIGINT,
-                    always_reply_channel_ids TEXT,
-                    log_channel_id BIGINT,
-                    welcome_channel_id BIGINT,
-                    welcome_message TEXT,
-                    goodbye_message TEXT
-                )
-            """))
-            connection.execute(text("""
-                INSERT INTO guildsettings_new 
-                (guild_id, setup_complete, public_role_id, always_reply_channel_ids, 
-                 log_channel_id, welcome_channel_id, welcome_message, goodbye_message)
-                SELECT guild_id, setup_complete, public_role_id, always_reply_channel_ids,
-                       log_channel_id, welcome_channel_id, welcome_message, goodbye_message
-                FROM guildsettings
-            """))
-            connection.execute(text("DROP TABLE guildsettings"))
-            connection.execute(text("ALTER TABLE guildsettings_new RENAME TO guildsettings"))
+            _rebuild_guildsettings(connection)
             logger.info("Rebuilt guild settings without deprecated columns")
+
+        final_columns = {column['name'] for column in inspect(connection).get_columns('guildsettings')}
+        leftover = deprecated_columns & final_columns
+        if leftover:
+            raise RuntimeError(
+                "Guild settings migration failed; deprecated columns remain: "
+                + ", ".join(sorted(leftover))
+            )
 
         if version is None:
             connection.execute(text(
