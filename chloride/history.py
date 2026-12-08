@@ -10,7 +10,7 @@ from .utils import now
 import logging
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 adapter = TypeAdapter(ModelMessage)
 
@@ -113,33 +113,25 @@ def _migrate_schema(engine):
         if added_message_columns:
             logger.info("Migrated conversation history to scoped storage")
 
-        # Migrate GuildSettings for v4 schema
+        # Keep only columns that still exist on GuildSettings. Older builds added
+        # required columns (language, prefix, etc.) that the model no longer writes.
         gs_columns = {column['name'] for column in inspect(connection).get_columns('guildsettings')}
-        gs_new_columns = [
+        gs_kept_columns = [
             ('setup_complete', 'BOOLEAN DEFAULT 0'),
             ('public_role_id', 'BIGINT'),
-            ('bot_channel_ids', 'TEXT'),
+            ('always_reply_channel_ids', 'TEXT'),
             ('log_channel_id', 'BIGINT'),
-            ('prefix', 'VARCHAR(10)'),
-            ('disabled_commands', 'TEXT'),
-            ('language', "VARCHAR(10) DEFAULT 'en'"),
-            ('rate_limit', 'VARCHAR(10)'),
             ('welcome_channel_id', 'BIGINT'),
             ('welcome_message', 'TEXT'),
             ('goodbye_message', 'TEXT'),
-            ('auto_mod_enabled', 'BOOLEAN DEFAULT 0'),
-            ('history_retention_days', 'INTEGER'),
-            ('embed_responses', 'BOOLEAN DEFAULT 1'),
-            ('show_typing', 'BOOLEAN DEFAULT 1'),
-            ('delete_command_messages', 'BOOLEAN DEFAULT 0'),
         ]
         added_gs_columns = False
-        for column, definition in gs_new_columns:
+        for column, definition in gs_kept_columns:
             if column not in gs_columns:
                 connection.execute(text(f"ALTER TABLE guildsettings ADD COLUMN {column} {definition}"))
                 added_gs_columns = True
         if added_gs_columns:
-            logger.info("Migrated guild settings to v4 schema")
+            logger.info("Added missing guild settings columns")
 
         # Create Warning table if it doesn't exist (v5)
         tables = inspect(connection).get_table_names()
@@ -157,25 +149,26 @@ def _migrate_schema(engine):
             connection.execute(text("CREATE INDEX ix_warning_guild_id ON warning (guild_id)"))
             logger.info("Created warning table for moderation system")
 
-        # Migrate to multi-channel always-reply (v6)
-        if 'always_reply_channel_ids' not in gs_columns:
-            connection.execute(text("ALTER TABLE guildsettings ADD COLUMN always_reply_channel_ids TEXT"))
-            # Migrate old single-channel to new multi-channel format
-            if 'always_reply_channel_id' in gs_columns:
-                connection.execute(text(
-                    "UPDATE guildsettings SET always_reply_channel_ids = "
-                    "'[' || always_reply_channel_id || ']' "
-                    "WHERE always_reply_channel_id IS NOT NULL"
-                ))
-            logger.info("Migrated guild settings to v6 schema (multi-channel always-reply)")
-
-        # v7: Remove old columns that are no longer in the model by recreating the table
-        # This is needed because SQLite doesn't support DROP COLUMN in older versions
-        # and we can't insert new rows when old NOT NULL columns exist
-        # Always check for old columns regardless of version (in case of incomplete migration)
-        # Re-fetch columns in case previous migrations added them
+        # Migrate old single always-reply channel into the JSON list.
         gs_columns = {column['name'] for column in inspect(connection).get_columns('guildsettings')}
-        if 'language' in gs_columns or 'show_typing' in gs_columns:
+        if 'always_reply_channel_id' in gs_columns and 'always_reply_channel_ids' in gs_columns:
+            connection.execute(text(
+                "UPDATE guildsettings SET always_reply_channel_ids = "
+                "'[' || always_reply_channel_id || ']' "
+                "WHERE always_reply_channel_id IS NOT NULL "
+                "AND (always_reply_channel_ids IS NULL OR always_reply_channel_ids = '')"
+            ))
+            logger.info("Migrated single always-reply channel to multi-channel list")
+
+        # Rebuild guildsettings without deprecated NOT NULL columns (language, prefix, etc.).
+        # Re-fetch columns because earlier steps may have just added the ones we keep.
+        gs_columns = {column['name'] for column in inspect(connection).get_columns('guildsettings')}
+        deprecated_columns = {
+            'language', 'prefix', 'rate_limit', 'bot_channel_ids', 'disabled_commands',
+            'auto_mod_enabled', 'history_retention_days', 'embed_responses', 'show_typing',
+            'delete_command_messages', 'always_reply_channel_id', 'interactive_buttons',
+        }
+        if deprecated_columns & gs_columns:
             connection.execute(text("""
                 CREATE TABLE guildsettings_new (
                     guild_id BIGINT PRIMARY KEY,
@@ -198,7 +191,7 @@ def _migrate_schema(engine):
             """))
             connection.execute(text("DROP TABLE guildsettings"))
             connection.execute(text("ALTER TABLE guildsettings_new RENAME TO guildsettings"))
-            logger.info("Migrated guild settings to v7 schema (removed deprecated columns)")
+            logger.info("Rebuilt guild settings without deprecated columns")
 
         if version is None:
             connection.execute(text(

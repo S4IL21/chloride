@@ -529,12 +529,20 @@ def get_guild_settings(engine, guild_id: int) -> GuildSettings:
 
 
 def is_always_reply_channel(engine, guild_id: int, channel_id: int) -> bool:
-    """Check if a channel is configured for always-reply."""
-    settings = get_guild_settings(engine, guild_id)
-    if not settings.always_reply_channel_ids:
-        return False
+    """Check if a channel is configured for always-reply.
+
+    Fail closed: a settings lookup error must not make every channel look addressed.
+    """
     try:
-        channel_ids = json.loads(settings.always_reply_channel_ids)
+        with Session(engine) as session:
+            settings = session.get(GuildSettings, guild_id)
+            raw = settings.always_reply_channel_ids if settings else None
+        if not raw:
+            return False
+        channel_ids = json.loads(raw)
         return channel_id in channel_ids
-    except (json.JSONDecodeError, TypeError):
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return False
+    except Exception:
+        logger.exception("Failed to check always-reply for guild %s", guild_id)
         return False

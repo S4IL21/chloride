@@ -124,3 +124,37 @@ def test_init_db_migrates_legacy_guildsettings(tmp_path):
         )).one()
     assert row.guild_id == 123
     assert row.always_reply_channel_ids == '[456]'  # Migrated to JSON array
+    assert 'always_reply_channel_id' not in columns
+
+
+def test_init_db_drops_legacy_not_null_columns(tmp_path):
+    """Old required columns must not survive, or new inserts fail."""
+    uri = f"sqlite:///{tmp_path / 'legacy-not-null.db'}"
+    legacy = create_engine(uri)
+    with legacy.begin() as connection:
+        connection.execute(text(
+            "CREATE TABLE guildsettings ("
+            "guild_id BIGINT PRIMARY KEY, "
+            "language VARCHAR(10) NOT NULL, "
+            "show_typing BOOLEAN NOT NULL, "
+            "setup_complete BOOLEAN DEFAULT 0)"
+        ))
+        connection.execute(text(
+            "INSERT INTO guildsettings (guild_id, language, show_typing, setup_complete) "
+            "VALUES (123, 'en', 1, 1)"
+        ))
+    legacy.dispose()
+
+    engine = init_db(uri)
+    columns = {column['name'] for column in inspect(engine).get_columns('guildsettings')}
+    assert 'language' not in columns
+    assert 'show_typing' not in columns
+
+    with engine.begin() as connection:
+        connection.execute(text(
+            "INSERT INTO guildsettings (guild_id, setup_complete) VALUES (456, 0)"
+        ))
+        setup_complete = connection.execute(text(
+            "SELECT setup_complete FROM guildsettings WHERE guild_id = 123"
+        )).scalar_one()
+    assert bool(setup_complete) is True
