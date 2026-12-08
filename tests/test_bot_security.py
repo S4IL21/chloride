@@ -343,6 +343,7 @@ def test_on_message_always_answers_dms_and_configured_channels(tmp_path, monkeyp
     bot.engine = engine
     bot.config = _config(DISCORD_PREFIX='--')
     bot._setup_warned_channels = set()
+    bot.pending_messages = {}
     bot._may_chat = lambda author: (True, Tier())
     bot._wait_for_rate_slot = AsyncMock()
     bot._handle_message = AsyncMock()
@@ -350,8 +351,9 @@ def test_on_message_always_answers_dms_and_configured_channels(tmp_path, monkeyp
     bot._is_reply2bot = AsyncMock(return_value=False)
     monkeypatch.setattr('chloride.bot.moderation.is_blocked', lambda engine, user_id: (False, None))
     author = SimpleNamespace(id=42, bot=False)
-    dm = SimpleNamespace(author=author, guild=None, channel=SimpleNamespace(id=8))
+    dm = SimpleNamespace(id=1001, author=author, guild=None, channel=SimpleNamespace(id=8))
     guild_message = SimpleNamespace(
+        id=1002,
         author=author,
         guild=SimpleNamespace(id=10),
         channel=SimpleNamespace(id=5),
