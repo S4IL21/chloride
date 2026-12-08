@@ -273,6 +273,7 @@ class ChlorideBot(discord.Client):
         self.active_runs: dict[int, ActiveRun] = {}         # channel id : {'run': AgentRun, 'message': latest message}
         self.rate_hits: dict[tuple[Optional[int], int], deque] = {} # (guild, user) : timestamps
         self.rate_locks: dict[tuple[Optional[int], int], asyncio.Lock] = {}
+        self.pending_messages: dict[int, discord.Message] = {}  # message id : message (for edit tracking)
         self._setup_warned_channels: set[int] = set()
         self._cleanup_task: Optional[asyncio.Task] = None
         self.started_at = time.monotonic()
@@ -1793,11 +1794,30 @@ class ChlorideBot(discord.Client):
                             pass
                     return
 
-        await self._wait_for_rate_slot(message.author.id, tier, message.guild.id if message.guild else None)
-        if not self._author_still_allowed(message.author):
+        # Track this message as pending so edits can update it
+        self.pending_messages[message.id] = message
+        
+        try:
+            await self._wait_for_rate_slot(message.author.id, tier, message.guild.id if message.guild else None)
+            if not self._author_still_allowed(message.author):
+                return
+            
+            # Get the latest version of the message (might have been edited)
+            latest_message = self.pending_messages.get(message.id, message)
+            return await self._handle_message(latest_message, tier=tier)
+        finally:
+            # Clean up pending message tracking
+            self.pending_messages.pop(message.id, None)
+
+    async def on_message_edit(self, before: discord.Message, after: discord.Message):
+        """Handle message edits - update pending messages if edited before bot responds."""
+        if after.author == self.user or after.author.bot:
             return
         
-        return await self._handle_message(message, tier=tier)
+        # If this message is pending (waiting to be processed), update it
+        if after.id in self.pending_messages:
+            self.pending_messages[after.id] = after
+            logger.debug("Updated pending message %s with edited content", after.id)
 
     async def on_member_update(self, before: discord.Member, after: discord.Member):
         if {role.id for role in before.roles} == {role.id for role in after.roles}:
