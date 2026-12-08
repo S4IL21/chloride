@@ -544,6 +544,24 @@ Message ID: {msg.id} - use this in code if you want to do something like downloa
     {[a.filename for a in msg.attachments]}
 """
 
+    # Detect embedded GIFs/videos (gifv embeds from Klipy, Tenor, Giphy, etc.)
+    embedded_videos = []
+    for embed in msg.embeds:
+        if embed.type == "gifv" and embed.video and embed.video.url:
+            provider = embed.provider.name if embed.provider else "Unknown"
+            embedded_videos.append({
+                'url': embed.video.url,
+                'provider': provider,
+                'title': embed.title or 'Untitled'
+            })
+    
+    if embedded_videos:
+        video_list = [f"{v['provider']}: {v['url']}" for v in embedded_videos]
+        data += f"""
+{len(embedded_videos)} embedded GIF/video(s) detected (use `analyse_file` with type 'video' or 'image' to analyze):
+    {video_list}
+"""
+
     if not msg.reference:
         # data += "\n\nThe message is not replying to anything."
         ...
@@ -1288,7 +1306,58 @@ async def analyse_file(ctx: RunContext[Deps], url: str, file_type: FileType, que
     except Exception as e:
         logger.warning("File analysis failed with unknown error: %s", e, exc_info=e)
         return f"There was an unknown error during the operation. {e}"
+
+
+@agent.tool()
+async def analyse_video_frames(ctx: RunContext[Deps], url: str, query: Optional[str] = None, num_frames: int = 3) -> str:
+    """
+    Extract and analyze frames from a video URL. Useful for GIFs and short videos where
+    the model doesn't support direct video analysis.
     
+    This extracts evenly-spaced frames from the video using ffmpeg and analyzes each frame
+    as an image. Good for analyzing animated GIFs, Klipy GIFs, Tenor GIFs, etc.
+    
+    Args:
+        url: HTTP(S) URL to the video/GIF file
+        query: Optional question to ask about the video content
+        num_frames: Number of frames to extract (1-5, default 3)
+    
+    Returns:
+        Analysis of the extracted frames
+    """
+    from . import integrations
+    
+    num_frames = max(1, min(5, num_frames))
+    
+    if not url.startswith(('http://', 'https://')):
+        return "URL must be an HTTP or HTTPS URL."
+    
+    try:
+        frames = await integrations.extract_video_frames(url, num_frames=num_frames)
+    except RuntimeError as e:
+        return f"Frame extraction failed: {e}"
+    except TimeoutError as e:
+        return f"Frame extraction timed out: {e}"
+    except Exception as e:
+        return f"Failed to extract frames: {e}"
+    
+    if not frames:
+        return "No frames could be extracted from the video."
+    
+    # Analyze each frame
+    results = []
+    for i, frame_data in enumerate(frames, 1):
+        try:
+            frame_query = f"Frame {i}/{len(frames)}: {query}" if query else f"Describe what you see in this frame ({i}/{len(frames)})."
+            analysis = await analyze_content(ctx.deps.model, frame_data, 'image/png', frame_query)
+            results.append(f"**Frame {i}:** {analysis}")
+        except Exception as e:
+            results.append(f"**Frame {i}:** Failed to analyze - {e}")
+    
+    summary = f"Analyzed {len(frames)} frame(s) from the video:\n\n" + "\n\n".join(results)
+    return summary
+
+
 @agent.tool()
 async def trigger_reboot(ctx: RunContext[Deps]):
     """

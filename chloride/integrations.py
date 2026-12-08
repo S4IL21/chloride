@@ -40,6 +40,78 @@ def _reset_image_client():
     _image_client = None
 
 
+async def extract_video_frames(video_url: str, num_frames: int = 3, timeout: int = 30) -> list[bytes]:
+    """
+    Extract frames from a video URL using ffmpeg.
+    Returns a list of PNG image bytes for each extracted frame.
+    
+    Args:
+        video_url: URL of the video to extract frames from
+        num_frames: Number of frames to extract (default 3: start, middle, end-ish)
+        timeout: Timeout in seconds for the ffmpeg process
+    
+    Returns:
+        List of PNG image bytes for each frame
+    """
+    import subprocess
+    import tempfile
+    import os
+    from pathlib import Path
+    
+    frames = []
+    temp_dir = None
+    
+    try:
+        # Create temp directory for frames
+        temp_dir = tempfile.mkdtemp(prefix='chloride_frames_')
+        output_pattern = os.path.join(temp_dir, 'frame_%03d.png')
+        
+        # Use ffmpeg to extract frames
+        # -ss 0 starts from beginning, -vf selects frames evenly distributed
+        cmd = [
+            'ffmpeg', '-y',
+            '-i', video_url,
+            '-vf', f'select=not(mod(n\\,{max(1, 30 // num_frames)})),scale=640:-1',  # Select every Nth frame, scale to 640px width
+            '-frames:v', str(num_frames),
+            '-f', 'image2',
+            output_pattern,
+        ]
+        
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        
+        try:
+            await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except asyncio.TimeoutError:
+            proc.kill()
+            raise TimeoutError(f"Frame extraction timed out after {timeout}s")
+        
+        # Read extracted frames
+        for i in range(1, num_frames + 1):
+            frame_path = Path(temp_dir) / f'frame_{i:03d}.png'
+            if frame_path.exists():
+                frames.append(frame_path.read_bytes())
+        
+        if not frames:
+            raise ValueError("No frames could be extracted from the video")
+        
+        return frames
+        
+    except FileNotFoundError:
+        raise RuntimeError("ffmpeg is not installed or not in PATH")
+    finally:
+        # Cleanup temp directory
+        if temp_dir:
+            import shutil
+            try:
+                shutil.rmtree(temp_dir)
+            except Exception:
+                pass
+
+
 async def search_web(query: str, limit: int = 5) -> list[dict[str, str]]:
     query = query.strip()
     if not query:
