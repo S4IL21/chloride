@@ -405,7 +405,11 @@ class ChlorideBot(discord.Client):
                 data, extension = await integrations.generate_image(self.config, prompt)
             except (ValueError, httpx.HTTPError) as exc:
                 logger.warning("Image generation failed actor=%s guild=%s: %s", interaction.user.id, interaction.guild_id, exc)
-                return await interaction.followup.send("Image generation failed or is not configured.", ephemeral=True)
+                return await interaction.followup.send(
+                    f"Image generation failed: {exc}"[:1900],
+                    ephemeral=True,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
             await interaction.followup.send(
                 file=discord.File(io.BytesIO(data), filename=f"generated.{extension}"),
                 allowed_mentions=discord.AllowedMentions.none(),
@@ -438,7 +442,7 @@ class ChlorideBot(discord.Client):
             except (ValueError, httpx.HTTPError, discord.HTTPException) as exc:
                 logger.warning("Image editing failed actor=%s guild=%s: %s", interaction.user.id, interaction.guild_id, exc)
                 return await interaction.followup.send(
-                    "Image editing failed or is not configured.",
+                    f"Image editing failed: {exc}"[:1900],
                     ephemeral=True,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )

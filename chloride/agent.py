@@ -1678,7 +1678,7 @@ async def generate_image(
         data, extension = await integrations.generate_image(ctx.deps.config, prompt, size)
     except (ValueError, httpx.HTTPError) as exc:
         logger.warning("Image generation failed for user %s: %s", ctx.deps.author_id, exc)
-        return "Image generation failed or is not configured."
+        return f"Image generation failed: {exc}"[:1900]
 
     ctx.deps.generated_files.append((f'generated.{extension}', data))
     return "Image generated and attached."
@@ -1709,7 +1709,7 @@ async def edit_image(
         )
     except (ValueError, httpx.HTTPError, discord.HTTPException) as exc:
         logger.warning("Image editing failed for user %s: %s", ctx.deps.author_id, exc)
-        return "Image editing failed or is not configured."
+        return f"Image editing failed: {exc}"[:1900]
 
     ctx.deps.generated_files.append((f'edited.{extension}', data))
     return "Image edited and attached."
