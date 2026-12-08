@@ -1765,11 +1765,11 @@ class ChlorideBot(discord.Client):
         if message.author == self.user:
             return
 
-        # Handle bot messages - only respond if configured and bot mentions us
+        # Handle bot messages - only respond if configured and bot mentions/replies to us
         if message.author.bot:
             if not self.config.RESPOND_TO_BOTS:
                 return
-            if not self._message_mentions_bot(message):
+            if not self._message_mentions_bot(message) and not await self._is_reply2bot(message):
                 return
 
         blocked, reason = moderation.is_blocked(self.engine, message.author.id)
