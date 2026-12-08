@@ -342,7 +342,7 @@ def test_on_message_always_answers_dms_and_configured_channels(tmp_path, monkeyp
     # bot.user is a property that reads from _connection.user, so no need to set it
     bot.engine = engine
     bot.config = _config(DISCORD_PREFIX='--')
-    bot._setup_warned_channels = set()
+
     bot.pending_messages = {}
     bot._may_chat = lambda author: (True, Tier())
     bot._wait_for_rate_slot = AsyncMock()

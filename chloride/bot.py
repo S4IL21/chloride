@@ -274,7 +274,7 @@ class ChlorideBot(discord.Client):
         self.rate_hits: dict[tuple[Optional[int], int], deque] = {} # (guild, user) : timestamps
         self.rate_locks: dict[tuple[Optional[int], int], asyncio.Lock] = {}
         self.pending_messages: dict[int, discord.Message] = {}  # message id : message (for edit tracking)
-        self._setup_warned_channels: set[int] = set()
+
         self._cleanup_task: Optional[asyncio.Task] = None
         self.started_at = time.monotonic()
         self._guild_settings_cache: dict[int, tuple[float, Optional[GuildSettings]]] = {}  # guild_id : (timestamp, settings)
@@ -1641,21 +1641,6 @@ class ChlorideBot(discord.Client):
                             self.channel_locks.pop(channel_id, None)
                             cleaned += 1
 
-                # Clean up _setup_warned_channels for guilds that have completed setup
-                # or channels that no longer exist
-                warned_to_remove = set()
-                for channel_id in self._setup_warned_channels:
-                    channel = self.get_channel(channel_id)
-                    if channel is None:
-                        warned_to_remove.add(channel_id)
-                    elif hasattr(channel, 'guild') and channel.guild:
-                        with Session(self.engine) as session:
-                            settings = session.get(GuildSettings, channel.guild.id)
-                            if settings and settings.setup_complete:
-                                warned_to_remove.add(channel_id)
-                self._setup_warned_channels -= warned_to_remove
-                cleaned += len(warned_to_remove)
-
                 # Clean up expired _guild_settings_cache entries
                 expired_cache_keys = [
                     guild_id for guild_id, (timestamp, _) in self._guild_settings_cache.items()
@@ -1774,25 +1759,21 @@ class ChlorideBot(discord.Client):
             with Session(self.engine) as session:
                 settings = session.get(GuildSettings, message.guild.id)
                 if not settings or not settings.setup_complete:
-                    # Only show warning once per channel to avoid spam
-                    if message.channel.id not in self._setup_warned_channels:
-                        self._setup_warned_channels.add(message.channel.id)
-                        bot_name = self.user.display_name if self.user else "the bot"
-                        embed = discord.Embed(
-                            title="⚠️ Setup Required",
-                            description=(
-                                f"This server hasn't been configured for {bot_name} yet!\n\n"
-                                f"A server administrator needs to run **`/setup`** before {bot_name} can respond to messages.\n\n"
-                                "This only takes a minute and lets you customize how the bot works in your server."
-                            ),
-                            color=discord.Color.orange(),
-                        )
-                        embed.set_footer(text="Only server administrators can run /setup")
-                        try:
-                            await message.channel.send(embed=embed)
-                        except discord.HTTPException:
-                            pass
-                    # Always return if setup not complete, even if we already warned
+                    bot_name = self.user.display_name if self.user else "the bot"
+                    embed = discord.Embed(
+                        title="⚠️ Setup Required",
+                        description=(
+                            f"This server hasn't been configured for {bot_name} yet!\n\n"
+                            f"A server administrator needs to run **`/setup`** before {bot_name} can respond to messages.\n\n"
+                            "This only takes a minute and lets you customize how the bot works in your server."
+                        ),
+                        color=discord.Color.orange(),
+                    )
+                    embed.set_footer(text="Only server administrators can run /setup")
+                    try:
+                        await message.channel.send(embed=embed)
+                    except discord.HTTPException:
+                        pass
                     return
 
         # Track this message as pending so edits can update it
