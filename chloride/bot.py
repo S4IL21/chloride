@@ -1774,7 +1774,7 @@ class ChlorideBot(discord.Client):
             with Session(self.engine) as session:
                 settings = session.get(GuildSettings, message.guild.id)
                 if not settings or not settings.setup_complete:
-                    # Only respond once per channel to avoid spam
+                    # Only show warning once per channel to avoid spam
                     if message.channel.id not in self._setup_warned_channels:
                         self._setup_warned_channels.add(message.channel.id)
                         bot_name = self.user.display_name if self.user else "the bot"
@@ -1792,6 +1792,7 @@ class ChlorideBot(discord.Client):
                             await message.channel.send(embed=embed)
                         except discord.HTTPException:
                             pass
+                    # Always return if setup not complete, even if we already warned
                     return
 
         # Track this message as pending so edits can update it
