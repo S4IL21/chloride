@@ -5,9 +5,10 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
+from pydantic_ai.messages import ModelRequest, UserPromptPart
 from sqlmodel import Session, select
 
-from chloride.bot import CHANNEL_TOOL_NAMES, ChlorideBot, _command_attribution, _reply_or_send, creation
+from chloride.bot import CHANNEL_TOOL_NAMES, ChlorideBot, _command_attribution, _history_without_live_context, _reply_or_send, creation
 from chloride.config import Config, Tier
 from chloride.history import GuildSettings, Message, init_db
 
@@ -323,6 +324,61 @@ def test_time_taken_footer_can_be_disabled(monkeypatch):
 
         text = channel.send.await_args.args[0]
         assert ('Time taken: 8.0s' in text) is show_time
+
+
+def test_live_context_is_part_of_user_request_not_system_instructions(tmp_path, monkeypatch):
+    received = {}
+
+    @asynccontextmanager
+    async def scope():
+        yield
+
+    @asynccontextmanager
+    async def agent_iter(prompt, **kwargs):
+        received['prompt'] = prompt
+        received['kwargs'] = kwargs
+
+        class Run:
+            result = SimpleNamespace(output='ok', new_messages=lambda: [])
+
+            async def __aiter__(self):
+                if False:
+                    yield None
+
+        yield Run()
+
+    bot = object.__new__(ChlorideBot)
+    bot.engine = init_db(f"sqlite:///{tmp_path / 'bot.db'}")
+    bot.config = _config()
+    bot.model = 'test:model'
+    bot.agent = SimpleNamespace(iter=agent_iter)
+    bot.scheduler = None
+    bot.active_runs = {}
+    bot._channel_lock = lambda channel_id: scope()
+    bot._author_still_allowed = lambda author: True
+    bot._active_capabilities = lambda tier, allowed: []
+    channel = SimpleNamespace(id=5, guild=None, typing=scope, send=AsyncMock())
+
+    asyncio.run(bot._respond_in_channel(
+        channel, ['Hello'], tier=Tier(), author=SimpleNamespace(id=42),
+        include_recent_context=False, include_saved_history=False,
+    ))
+
+    assert received['prompt'][0].startswith('# Live Context\n')
+    assert received['prompt'][-1] == 'Hello'
+    assert received['kwargs']['message_history'] == []
+    channel.send.assert_awaited_once()
+
+
+def test_live_context_is_not_retained_in_saved_history():
+    request = ModelRequest(parts=[UserPromptPart(content=['live snapshot', 'actual question'])])
+    messages = [request, ModelRequest(parts=[UserPromptPart(content='follow-up')])]
+
+    cleaned = _history_without_live_context(messages, 'live snapshot')
+
+    assert cleaned[0].parts[0].content == ['actual question']
+    assert cleaned[1].parts[0].content == 'follow-up'
+    assert request.parts[0].content == ['live snapshot', 'actual question']
 
 
 def test_server_admin_cannot_reset_shared_history(tmp_path, monkeypatch):

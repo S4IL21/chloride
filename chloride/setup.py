@@ -86,51 +86,37 @@ SETUP_STEPS = [
 ]
 
 
-class PublicRoleSelect(ui.Select):
-    """Special select for public role that includes @everyone option."""
-    
-    def __init__(self, guild: discord.Guild, setting: str):
+class PublicRoleSelect(ui.RoleSelect):
+    """Discord's searchable role picker, without a 25-role static-option limit."""
+
+    def __init__(self, setting: str):
         self.setting = setting
-        self.guild = guild
-        
-        options = [
-            discord.SelectOption(
-                value="everyone",
-                label="@everyone (default)",
-                description="Anyone who can see a channel shares its history",
-                emoji="🌐",
-                default=True,
-            ),
-        ]
-        
-        # Filter out bot-managed and integration roles, then take up to 24 (Discord limit is 25 options)
-        valid_roles = [
-            role for role in guild.roles[1:]  # Skip @everyone (index 0)
-            if not role.is_bot_managed() and not role.is_integration()
-        ]
-        # Sort by position (highest first) and take top 24
-        for role in sorted(valid_roles, key=lambda r: r.position, reverse=True)[:24]:
-            options.append(discord.SelectOption(
-                value=str(role.id),
-                label=f"@{role.name}"[:100],
-                description=f"{len(role.members)} members" if hasattr(role, 'members') else None,
-            ))
-        
         super().__init__(
-            placeholder="Select a role...",
-            options=options,
+            placeholder="Search for a public role...",
             min_values=1,
             max_values=1,
         )
-    
+
     async def callback(self, interaction: discord.Interaction):
         view: SetupWizard = self.view
-        value = self.values[0]
-        if value == "everyone":
-            view.settings[self.setting] = None  # None means @everyone
-        else:
-            view.settings[self.setting] = int(value)
-        await interaction.response.defer()
+        role = self.values[0]
+        view.settings[self.setting] = None if role.id == view.guild.id else role.id
+        view._update_view()
+        await interaction.response.edit_message(embed=view.build_embed(), view=view)
+
+
+class EveryoneButton(ui.Button):
+    """Choose the default public role without depending on Discord's role picker."""
+
+    def __init__(self, setting: str):
+        super().__init__(style=discord.ButtonStyle.secondary, label="Use @everyone", emoji="🌐")
+        self.setting = setting
+
+    async def callback(self, interaction: discord.Interaction):
+        view: SetupWizard = self.view
+        view.settings[self.setting] = None
+        view._update_view()
+        await interaction.response.edit_message(embed=view.build_embed(), view=view)
 
 
 class MultiChannelSelect(ui.ChannelSelect):
@@ -151,7 +137,8 @@ class MultiChannelSelect(ui.ChannelSelect):
             view.settings[self.setting] = json.dumps([ch.id for ch in self.values])
         else:
             view.settings[self.setting] = None
-        await interaction.response.defer()
+        view._update_view()
+        await interaction.response.edit_message(embed=view.build_embed(), view=view)
 
 
 class ChannelSelect(ui.ChannelSelect):
@@ -172,7 +159,8 @@ class ChannelSelect(ui.ChannelSelect):
             view.settings[self.setting] = self.values[0].id
         else:
             view.settings[self.setting] = None
-        await interaction.response.defer()
+        view._update_view()
+        await interaction.response.edit_message(embed=view.build_embed(), view=view)
 
 
 class WelcomeConfigButton(ui.Button):
@@ -212,7 +200,8 @@ class WelcomeConfigButton(ui.Button):
                         pass
                 view.settings['welcome_message'] = modal_self.welcome_msg.value or None
                 view.settings['goodbye_message'] = modal_self.goodbye_msg.value or None
-                await inter.response.defer()
+                view._update_view()
+                await inter.response.edit_message(embed=view.build_embed(), view=view)
         
         await interaction.response.send_modal(WelcomeModal())
 
@@ -229,19 +218,12 @@ class BackButton(ui.Button):
 
 
 class NextButton(ui.Button):
-    def __init__(self):
-        super().__init__(style=discord.ButtonStyle.primary, label="Next", emoji="➡️")
-    
-    async def callback(self, interaction: discord.Interaction):
-        view: SetupWizard = self.view
-        view.step_index = min(len(SETUP_STEPS) - 1, view.step_index + 1)
-        view._update_view()
-        await interaction.response.edit_message(embed=view.build_embed(), view=view)
-
-
-class SkipButton(ui.Button):
-    def __init__(self):
-        super().__init__(style=discord.ButtonStyle.secondary, label="Skip", emoji="⏭️")
+    def __init__(self, skip: bool = False):
+        super().__init__(
+            style=discord.ButtonStyle.secondary if skip else discord.ButtonStyle.primary,
+            label="Skip" if skip else "Continue",
+            emoji="⏭️" if skip else "➡️",
+        )
     
     async def callback(self, interaction: discord.Interaction):
         view: SetupWizard = self.view
@@ -352,7 +334,8 @@ class SetupWizard(ui.View):
         
         # Add step-specific components
         if step['type'] == 'public_role':
-            self.add_item(PublicRoleSelect(self.guild, step['setting']))
+            self.add_item(PublicRoleSelect(step['setting']))
+            self.add_item(EveryoneButton(step['setting']))
         elif step['type'] == 'multi_channel':
             self.add_item(MultiChannelSelect(step['setting']))
         elif step['type'] == 'channel':
@@ -365,11 +348,14 @@ class SetupWizard(ui.View):
             self.add_item(BackButton())
         
         if self.step_index < len(SETUP_STEPS) - 1:
-            self.add_item(NextButton())
-            if step.get('optional', False):
-                self.add_item(SkipButton())
+            self.add_item(NextButton(skip=step.get('optional', False) and not self._step_is_configured(step)))
         else:
             self.add_item(FinishButton())
+
+    def _step_is_configured(self, step: dict) -> bool:
+        if step['type'] == 'welcome_config':
+            return any(self.settings.get(key) for key in ('welcome_channel_id', 'welcome_message', 'goodbye_message'))
+        return bool(self.settings.get(step.get('setting')))
     
     def build_embed(self) -> discord.Embed:
         """Build embed for current step."""
@@ -378,6 +364,8 @@ class SetupWizard(ui.View):
         # Replace "the bot" with actual bot name
         title = step['title'].replace('Setup', f'{self.bot_name} Setup') if 'Setup' in step['title'] else step['title']
         description = step['description']
+        if step.get('optional'):
+            description += "\n\n*Optional: configure this step, or skip it. Existing settings are kept.*"
         
         embed = discord.Embed(
             title=title,

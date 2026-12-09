@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -24,6 +25,22 @@ def test_memory_tools_modify_configured_extra_context(tmp_path: Path):
 
     asyncio.run(agent_module.delete_memory(ctx, 'Preferred color: lime'))
     assert 'Preferred color' not in memory.read_text()
+
+
+def test_live_time_changes_user_context_not_system_instructions(monkeypatch):
+    instructions = [item.instruction for item in agent_module.agent._instructions]
+    assert instructions == [agent_module.system_prompt]
+
+    deps = agent_module.Deps(model='test:model')
+    times = iter((datetime(2026, 1, 1, tzinfo=timezone.utc), datetime(2026, 1, 2, tzinfo=timezone.utc)))
+    monkeypatch.setattr(agent_module.utils, 'now', lambda: next(times))
+
+    first = asyncio.run(agent_module.live_context(deps))
+    second = asyncio.run(agent_module.live_context(deps))
+
+    assert '2026-01-01' in first
+    assert '2026-01-02' in second
+    assert first != second
 
 
 def test_memory_update_rejects_invalid_jinja_without_changing_file(tmp_path: Path):

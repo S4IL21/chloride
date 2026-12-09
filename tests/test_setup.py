@@ -1,13 +1,20 @@
 """Tests for the per-server setup and settings system."""
 
+import asyncio
 import json
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import discord
 
 from sqlmodel import Session
 
 from chloride.history import GuildSettings, init_db
 from chloride.setup import (
     DEFAULTS,
+    EveryoneButton,
+    NextButton,
+    PublicRoleSelect,
     SetupWizard,
     SettingsView,
     get_guild_settings,
@@ -169,3 +176,73 @@ def test_setup_wizard_saves_settings(tmp_path):
         assert settings.log_channel_id == 777
         assert settings.welcome_message == 'Hello!'
         assert settings.setup_complete is True
+
+
+def test_public_role_picker_can_choose_role_beyond_first_24(tmp_path):
+    engine = init_db(f"sqlite:///{tmp_path / 'test.db'}")
+    guild = _mock_guild()
+    guild.roles = [SimpleNamespace(id=guild.id)] + [
+        SimpleNamespace(id=1000 + i, mention=f'<@&{1000 + i}>') for i in range(40)
+    ]
+    guild.get_role.side_effect = lambda role_id: next((r for r in guild.roles if r.id == role_id), None)
+    wizard = SetupWizard(guild, engine, _mock_user())
+    wizard.step_index = 1
+    wizard._update_view()
+
+    picker = next(item for item in wizard.children if isinstance(item, PublicRoleSelect))
+    assert isinstance(picker, discord.ui.RoleSelect)
+    picker._values = [guild.roles[-1]]
+    interaction = SimpleNamespace(response=SimpleNamespace(edit_message=AsyncMock()))
+
+    asyncio.run(picker.callback(interaction))
+
+    assert wizard.settings['public_role_id'] == guild.roles[-1].id
+    assert interaction.response.edit_message.await_args.kwargs['embed'].fields[0].value == guild.roles[-1].mention
+
+
+def test_public_role_picker_can_restore_everyone(tmp_path):
+    engine = init_db(f"sqlite:///{tmp_path / 'test.db'}")
+    guild = _mock_guild()
+    wizard = SetupWizard(guild, engine, _mock_user())
+    wizard.step_index = 1
+    wizard.settings['public_role_id'] = 42
+    wizard._update_view()
+    everyone = next(item for item in wizard.children if isinstance(item, EveryoneButton))
+    interaction = SimpleNamespace(response=SimpleNamespace(edit_message=AsyncMock()))
+
+    asyncio.run(everyone.callback(interaction))
+
+    assert wizard.settings['public_role_id'] is None
+    assert interaction.response.edit_message.await_args.kwargs['embed'].fields[0].value == '@everyone (default)'
+
+
+def test_optional_steps_have_one_continue_that_preserves_settings(tmp_path):
+    engine = init_db(f"sqlite:///{tmp_path / 'test.db'}")
+    wizard = SetupWizard(_mock_guild(), engine, _mock_user())
+    wizard.settings['public_role_id'] = 42
+    wizard.settings['log_channel_id'] = 99
+    interaction = SimpleNamespace(response=SimpleNamespace(edit_message=AsyncMock()))
+
+    for step_index, label in ((1, 'Continue'), (2, 'Skip'), (3, 'Continue'), (4, 'Skip')):
+        wizard.step_index = step_index
+        wizard._update_view()
+        assert [button.label for button in wizard.children if isinstance(button, NextButton)] == [label]
+        assert 'Existing settings are kept' in wizard.build_embed().description
+        next_button = next(button for button in wizard.children if isinstance(button, NextButton))
+        asyncio.run(next_button.callback(interaction))
+        assert wizard.step_index == step_index + 1
+
+    assert wizard.settings['public_role_id'] == 42
+    assert wizard.settings['log_channel_id'] == 99
+
+
+def test_welcome_step_switches_from_skip_to_continue_when_configured(tmp_path):
+    engine = init_db(f"sqlite:///{tmp_path / 'test.db'}")
+    wizard = SetupWizard(_mock_guild(), engine, _mock_user())
+    wizard.step_index = 4
+    wizard._update_view()
+    assert next(button for button in wizard.children if isinstance(button, NextButton)).label == 'Skip'
+
+    wizard.settings['welcome_message'] = 'Welcome {user}!'
+    wizard._update_view()
+    assert next(button for button in wizard.children if isinstance(button, NextButton)).label == 'Continue'

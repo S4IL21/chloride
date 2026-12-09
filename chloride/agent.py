@@ -477,10 +477,10 @@ def _guild_static_context(guild: discord.Guild) -> str:
     _GUILD_CTX_CACHE[guild.id] = (time.monotonic(), text)
     return text
 
-@agent.instructions
-async def dynamic_ctx(ctx: RunContext[Deps]):
-    msg = ctx.deps.message
-    channel = ctx.deps.channel or (msg.channel if msg else None)
+async def live_context(deps: Deps) -> str:
+    """Per-request Discord data; keep it out of the cacheable system instructions."""
+    msg = deps.message
+    channel = deps.channel or (msg.channel if msg else None)
     guild = getattr(channel, 'guild', None) or (msg.guild if msg else None)
 
     lines = [
@@ -521,7 +521,7 @@ async def dynamic_ctx(ctx: RunContext[Deps]):
     if guild is not None:
         lines += ['', '## Server',
             f"{guild.name} (id `{guild.id}`, {guild.member_count} members). "
-            f"Your [nick]name here is `{guild.me.display_name if getattr(guild, 'me', None) else ctx.deps.client.user.name}`."
+            f"Your [nick]name here is `{guild.me.display_name if getattr(guild, 'me', None) else deps.client.user.name}`."
         ]
 
         static = _guild_static_context(guild)

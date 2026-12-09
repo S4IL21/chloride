@@ -2,6 +2,7 @@ import discord
 import time, os, sys, json, asyncio, io
 import httpx
 from pydantic_ai import Agent, ToolCallPart, UserContent, AgentRun
+from pydantic_ai.messages import ModelRequest, UserPromptPart
 from pydantic_ai.models import Model
 import pydantic_ai.messages
 from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, RunCancelled
@@ -10,12 +11,13 @@ from sqlmodel import Session, select, delete
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 import logging
+from dataclasses import replace
 from typing import Optional, Sequence, TypedDict
 from collections import deque
 
 from .config import Config, Tier
 from . import prompts, utils, reminders, moderation, services, integrations, setup
-from .agent import ANALYSIS_MAX_BYTES, Deps, add_message_details, analyze_content, analyze_url, creation
+from .agent import ANALYSIS_MAX_BYTES, Deps, add_message_details, analyze_content, analyze_url, creation, live_context
 from .history import Message, adapter, Automation, GuildSettings, Warning, visible_history_statement
 
 logger = logging.getLogger(__name__)
@@ -128,6 +130,24 @@ async def _reply_or_send(reply_target, channel, content: str, **kwargs):
     except discord.HTTPException:
         # The invoking message may have been deleted while the model was running.
         return await channel.send(content, **kwargs)
+
+
+def _history_without_live_context(messages, live_context_text: str):
+    """Keep the current run's metadata out of future turns' saved history."""
+    cleaned = []
+    removed = False
+    for message in messages:
+        if not removed and isinstance(message, ModelRequest):
+            parts = []
+            for part in message.parts:
+                content = part.content if isinstance(part, UserPromptPart) else None
+                if live_context_text and isinstance(content, list) and content and content[0] == live_context_text:
+                    part = replace(part, content=content[1:])
+                    removed = True
+                parts.append(part)
+            message = replace(message, parts=parts)
+        cleaned.append(message)
+    return cleaned
 
 
 def _command_attribution(interaction: discord.Interaction, action: str, detail: Optional[str] = None) -> str:
@@ -1910,6 +1930,7 @@ class ChlorideBot(discord.Client):
         files_to_attach: list[str] = []
 
         deps = None
+        live_context_text = ''
         guild = getattr(channel, 'guild', None)
         
         async with channel.typing():
@@ -1964,6 +1985,10 @@ class ChlorideBot(discord.Client):
                     )
 
                     try:
+                        # Live Discord metadata and time change each run. Keep them in the
+                        # user request so the system-instruction prefix remains cacheable.
+                        live_context_text = await live_context(deps)
+                        prompt_parts = [live_context_text, *prompt_parts]
                         async with self.agent.iter(
                             prompt_parts,
                             deps            = deps,
@@ -1984,7 +2009,7 @@ class ChlorideBot(discord.Client):
                     if include_saved_history:
                         with Session(self.engine) as session:
                             shared = guild is not None and _history_is_server_shared(channel, guild, self.engine)
-                            for new_msg in result.new_messages():
+                            for new_msg in _history_without_live_context(result.new_messages(), live_context_text):
                                 session.add(Message(
                                     channel_id = channel.id,
                                     guild_id = getattr(guild, 'id', None),
@@ -2009,7 +2034,7 @@ class ChlorideBot(discord.Client):
                     try:
                         with Session(self.engine) as session:
                             shared = guild is not None and _history_is_server_shared(channel, guild, self.engine)
-                            for new_msg in e.new_messages():
+                            for new_msg in _history_without_live_context(e.new_messages(), live_context_text):
                                 session.add(Message(
                                     channel_id=channel.id,
                                     guild_id=getattr(guild, 'id', None),
