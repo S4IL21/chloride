@@ -551,6 +551,54 @@ def test_on_message_always_answers_dms_and_configured_channels(tmp_path, monkeyp
     assert bot._wait_for_rate_slot.await_count == 2
 
 
+def test_bot_replies_to_own_messages_when_bot_chat_enabled(tmp_path, monkeypatch):
+    engine = init_db(f"sqlite:///{tmp_path / 'bot.db'}")
+    bot = object.__new__(ChlorideBot)
+    bot._connection = SimpleNamespace(user=SimpleNamespace(id=1))
+    bot.engine = engine
+    bot.config = _config(RESPOND_TO_BOTS=True)
+    bot.pending_messages = {}
+    bot._may_chat = lambda author: (True, Tier())
+    bot._wait_for_rate_slot = AsyncMock()
+    bot._handle_message = AsyncMock()
+    bot._author_still_allowed = lambda author: True
+    monkeypatch.setattr('chloride.bot.moderation.is_blocked', lambda engine, user_id: (False, None))
+    monkeypatch.setattr('chloride.bot.setup.is_setup_complete', lambda engine, guild_id: True)
+
+    channel = SimpleNamespace(id=5, fetch_message=AsyncMock())
+    message = SimpleNamespace(
+        id=100, author=SimpleNamespace(id=42, bot=True),
+        guild=SimpleNamespace(id=10), channel=channel,
+        content='Thanks!', mentions=[],
+        reference=SimpleNamespace(message_id=99, resolved=SimpleNamespace(author=SimpleNamespace(id=1))),
+    )
+
+    asyncio.run(bot.on_message(message))
+    bot._handle_message.assert_awaited_once_with(message, tier=Tier())
+    channel.fetch_message.assert_not_awaited()
+
+    bot._handle_message.reset_mock()
+    message.reference.resolved = None
+    channel.fetch_message.return_value = SimpleNamespace(author=SimpleNamespace(id=1))
+    asyncio.run(bot.on_message(message))
+    bot._handle_message.assert_awaited_once()
+    channel.fetch_message.assert_awaited_with(99)
+
+    bot._handle_message.reset_mock()
+    message.reference.resolved = SimpleNamespace(author=SimpleNamespace(id=77))
+    asyncio.run(bot.on_message(message))
+    bot._handle_message.assert_not_awaited()
+
+    message.reference = None
+    asyncio.run(bot.on_message(message))
+    bot._handle_message.assert_not_awaited()
+
+    bot.config = _config(RESPOND_TO_BOTS=False)
+    message.reference = SimpleNamespace(message_id=99, resolved=SimpleNamespace(author=SimpleNamespace(id=1)))
+    asyncio.run(bot.on_message(message))
+    bot._handle_message.assert_not_awaited()
+
+
 def test_message_rate_limit_waits_instead_of_dropping(monkeypatch):
     bot = object.__new__(ChlorideBot)
     bot.rate_hits = {}

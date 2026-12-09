@@ -1549,13 +1549,14 @@ class ChlorideBot(discord.Client):
         if reference is None or not getattr(reference, 'message_id', None) or self.user is None:
             return False
         resolved = getattr(reference, 'resolved', None)
-        if isinstance(resolved, discord.Message):
-            return resolved.author.id == self.user.id
+        author_id = getattr(getattr(resolved, 'author', None), 'id', None)
+        if author_id is not None:
+            return author_id == self.user.id
         try:
             resolved = await message.channel.fetch_message(reference.message_id)
         except (discord.NotFound, discord.Forbidden, discord.HTTPException, AttributeError):
             return False
-        return isinstance(resolved, discord.Message) and resolved.author.id == self.user.id
+        return getattr(getattr(resolved, 'author', None), 'id', None) == self.user.id
 
     def _remove_prefix(self, content: str) -> str:
         """Remove any matching prefix from the message content."""
