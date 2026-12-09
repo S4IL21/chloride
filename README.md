@@ -68,6 +68,8 @@ server administrators should be able to manage channels through Chloride.
 - The **Ask Me** message context command analyzes a selected human-authored message with restricted permissions.
 - Each request automatically includes up to 10 preceding messages from channels the invoking user can read.
 - Bot output globally disables Discord mentions. Model-generated user, role, `@here`, and `@everyone` text cannot notify anyone.
+- Public `/ask`, `/image`, `/edit-image`, `/analyze`, `/preview`, and `/summarize` replies identify who invoked the command. `/search` results remain private to the requester.
+- Set `SHOW_TIME_TAKEN: false` in `config.yaml` to hide the elapsed-time line in assistant replies (enabled by default for replies taking over five seconds).
 
 ## Operations
 

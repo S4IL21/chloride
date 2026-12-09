@@ -129,6 +129,18 @@ async def _reply_or_send(reply_target, channel, content: str, **kwargs):
         # The invoking message may have been deleted while the model was running.
         return await channel.send(content, **kwargs)
 
+
+def _command_attribution(interaction: discord.Interaction, action: str, detail: Optional[str] = None) -> str:
+    """A public, non-pinging label for the person who invoked a command."""
+    label = f"{interaction.user.mention} {action}"
+    if detail is None:
+        return label
+    safe_detail = discord.utils.escape_markdown(utils.neutralize_mass_mentions(detail))
+    room = 1900 - len(label) - 2
+    if len(safe_detail) > room:
+        safe_detail = safe_detail[:room - 1] + '…'
+    return f"{label}: {safe_detail}"
+
 class ActiveRun(TypedDict):
     run: AgentRun
     message: discord.Message
@@ -307,8 +319,8 @@ class ChlorideBot(discord.Client):
 
             # Show who triggered it publicly
             await interaction.response.send_message(
-                f"{interaction.user.mention} asked about this message:",
-                allowed_mentions=discord.AllowedMentions(users=True),
+                _command_attribution(interaction, 'asked about this message:'),
+                allowed_mentions=discord.AllowedMentions.none(),
             )
             selected_other_user = message.author.id != interaction.user.id
             if selected_other_user:
@@ -344,7 +356,8 @@ class ChlorideBot(discord.Client):
             # Show who asked publicly, then respond
             try:
                 await interaction.response.send_message(
-                    f"{interaction.user.mention} asked:",
+                    _command_attribution(interaction, 'asked', prompt),
+                    allowed_mentions=discord.AllowedMentions.none(),
                 )
                 original = await interaction.original_response()
             except discord.HTTPException as e:
@@ -416,6 +429,7 @@ class ChlorideBot(discord.Client):
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
             await interaction.followup.send(
+                content=_command_attribution(interaction, 'generated an image', prompt),
                 file=discord.File(io.BytesIO(data), filename=f"generated.{extension}"),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -452,6 +466,7 @@ class ChlorideBot(discord.Client):
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
             await interaction.followup.send(
+                content=_command_attribution(interaction, 'edited an image', prompt),
                 file=discord.File(io.BytesIO(data), filename=f"edited.{extension}"),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -491,7 +506,7 @@ class ChlorideBot(discord.Client):
                     ephemeral=True,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
-            await self._send_interaction_output(interaction, output)
+            await self._send_interaction_output(interaction, output, action='analyzed an attachment')
 
         @self.tree.command(name='preview', description='Safely fetch and summarize a public link.')
         async def preview_link(interaction: discord.Interaction, url: str, question: Optional[str] = None):
@@ -518,7 +533,7 @@ class ChlorideBot(discord.Client):
                     ephemeral=True,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
-            await self._send_interaction_output(interaction, output)
+            await self._send_interaction_output(interaction, output, action='previewed a link')
 
         @self.tree.command(name='summarize', description='Summarize recent messages in the current channel.')
         async def summarize(interaction: discord.Interaction, messages: int = 50):
@@ -567,7 +582,7 @@ class ChlorideBot(discord.Client):
                     ephemeral=True,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
-            await self._send_interaction_output(interaction, output)
+            await self._send_interaction_output(interaction, output, action='requested a summary')
 
         @self.tree.command(name='reboot', description='Reboot the bot process.')
         async def reboot(interaction: discord.Interaction):
@@ -1382,8 +1397,9 @@ class ChlorideBot(discord.Client):
             return await interaction.followup.send(content, **kwargs)
         return await interaction.response.send_message(content, **kwargs)
 
-    async def _send_interaction_output(self, interaction: discord.Interaction, content: str) -> None:
+    async def _send_interaction_output(self, interaction: discord.Interaction, content: str, *, action: str) -> None:
         content = utils.neutralize_mass_mentions(content).strip() or "No summary was produced."
+        content = f"{_command_attribution(interaction, action)}\n\n{content}"
         for chunk in utils.chunk_string(content):
             await interaction.followup.send(
                 chunk,
@@ -2025,7 +2041,7 @@ class ChlorideBot(discord.Client):
 
                 end = time.time()
                 taken = round(end - start, 1)
-                if taken > 5:
+                if self.config.SHOW_TIME_TAKEN and taken > 5:
                     info.append(f"Time taken: {taken}s")
                 
                 if footer and result:

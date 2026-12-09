@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -6,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 import discord
 from sqlmodel import Session, select
 
-from chloride.bot import CHANNEL_TOOL_NAMES, ChlorideBot, _reply_or_send, creation
+from chloride.bot import CHANNEL_TOOL_NAMES, ChlorideBot, _command_attribution, _reply_or_send, creation
 from chloride.config import Config, Tier
 from chloride.history import GuildSettings, Message, init_db
 
@@ -227,6 +228,101 @@ def test_deleted_reply_target_falls_back_to_one_channel_message():
 
     reply_target.reply.assert_awaited_once()
     channel.send.assert_awaited_once_with('hello', allowed_mentions=None)
+
+
+def test_ask_shows_invoker_and_question_without_pinging(tmp_path, monkeypatch):
+    engine = init_db(f"sqlite:///{tmp_path / 'bot.db'}")
+    bot = ChlorideBot(_config(), SimpleNamespace(), 'test:model', engine, intents=discord.Intents.none())
+    bot._require_setup = AsyncMock(return_value=False)
+    bot._may_chat = lambda user: (True, Tier())
+    bot._rate_limited = lambda *args: False
+    bot._respond_in_channel = AsyncMock()
+    original = object()
+    user = SimpleNamespace(id=42, mention='<@42>', display_name='Alice')
+    interaction = SimpleNamespace(
+        user=user, guild_id=10, channel=SimpleNamespace(id=5),
+        response=SimpleNamespace(send_message=AsyncMock()),
+        original_response=AsyncMock(return_value=original),
+    )
+    monkeypatch.setattr('chloride.bot.moderation.is_blocked', lambda engine, user_id: (False, None))
+
+    asyncio.run(bot.tree.get_command('ask').callback(interaction, '  What now?  '))
+
+    args, kwargs = interaction.response.send_message.await_args
+    assert args == ('<@42> asked: What now?',)
+    assert kwargs['allowed_mentions'].users is False
+    assert bot._respond_in_channel.await_args.kwargs['message'] is original
+    assert bot._respond_in_channel.await_args.args[1] == ['Alice asked: What now?']
+    asyncio.run(bot.close())
+
+
+def test_command_attribution_escapes_untrusted_details_and_fits_discord():
+    interaction = SimpleNamespace(user=SimpleNamespace(mention='<@42>'))
+    label = _command_attribution(interaction, 'asked', '@everyone **hello**')
+    assert label.startswith('<@42> asked: everyone ')
+    assert '**hello**' not in label
+    assert len(_command_attribution(interaction, 'asked', 'x' * 4000)) <= 1900
+
+
+def test_image_command_identifies_requester(tmp_path, monkeypatch):
+    engine = init_db(f"sqlite:///{tmp_path / 'bot.db'}")
+    bot = ChlorideBot(_config(), SimpleNamespace(), 'test:model', engine, intents=discord.Intents.none())
+    bot._require_setup = AsyncMock(return_value=False)
+    bot._reject_blocked = AsyncMock(return_value=False)
+    bot._may_chat = lambda user: (True, Tier(allowed_tools=['generate_image']))
+    bot._rate_limited = lambda *args: False
+    monkeypatch.setattr('chloride.bot.integrations.generate_image', AsyncMock(return_value=(b'image', 'png')))
+    interaction = SimpleNamespace(
+        user=SimpleNamespace(id=42, mention='<@42>'), guild_id=10,
+        response=SimpleNamespace(defer=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()),
+    )
+
+    asyncio.run(bot.tree.get_command('image').callback(interaction, 'A lighthouse'))
+
+    kwargs = interaction.followup.send.await_args.kwargs
+    assert kwargs['content'] == '<@42> generated an image: A lighthouse'
+    assert kwargs['allowed_mentions'].users is False
+    asyncio.run(bot.close())
+
+
+def test_analysis_output_identifies_invoker_in_first_chunk():
+    bot = object.__new__(ChlorideBot)
+    interaction = SimpleNamespace(
+        user=SimpleNamespace(mention='<@42>'),
+        followup=SimpleNamespace(send=AsyncMock()),
+    )
+
+    asyncio.run(bot._send_interaction_output(interaction, 'x' * 4000, action='requested a summary'))
+
+    sent = interaction.followup.send.await_args_list
+    assert sent[0].args[0].startswith('<@42> requested a summary\n\n')
+    assert all(len(call.args[0]) <= 2000 for call in sent)
+    assert all(call.kwargs['allowed_mentions'].everyone is False for call in sent)
+
+
+def test_time_taken_footer_can_be_disabled(monkeypatch):
+    @asynccontextmanager
+    async def failing_lock():
+        raise RuntimeError('test failure')
+        yield
+
+    @asynccontextmanager
+    async def typing():
+        yield
+
+    for show_time in (True, False):
+        bot = object.__new__(ChlorideBot)
+        bot.config = _config(SHOW_TIME_TAKEN=show_time)
+        bot._channel_lock = lambda channel_id: failing_lock()
+        bot._author_still_allowed = lambda author: True
+        channel = SimpleNamespace(id=5, guild=None, typing=typing, send=AsyncMock())
+        monkeypatch.setattr('chloride.bot.time.time', iter((0.0, 8.0)).__next__)
+
+        asyncio.run(bot._respond_in_channel(channel, ['question'], tier=Tier(), author=SimpleNamespace(id=42)))
+
+        text = channel.send.await_args.args[0]
+        assert ('Time taken: 8.0s' in text) is show_time
 
 
 def test_server_admin_cannot_reset_shared_history(tmp_path, monkeypatch):

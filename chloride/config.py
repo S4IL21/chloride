@@ -96,6 +96,7 @@ class Config(BaseModel):
     DISCORD_TOKEN: Optional[str] = None
     DISCORD_PREFIX: str | List[str] = '-- '
     RESPOND_TO_BOTS: bool = False  # If True, respond to other bots when they ping this bot
+    SHOW_TIME_TAKEN: bool = True  # Include elapsed time in assistant response footers
     TIERS: Optional[Dict[str, Tier]] = None
 
     @property
