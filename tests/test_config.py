@@ -57,6 +57,13 @@ def test_load_config_accepts_existing_workspace_context(tmp_path: Path):
     assert load_config(config_path).AI_MODEL_NAME == "test:model"
 
 
+def test_load_config_disables_time_footer_from_yaml(tmp_path: Path):
+    config_path = tmp_path / 'config.yaml'
+    config_path.write_text('AI_MODEL_NAME: test:model\nAI_EXTRA_CONTEXT_PATH: ""\nSHOW_TIME_TAKEN: false\n')
+
+    assert load_config(config_path).SHOW_TIME_TAKEN is False
+
+
 def test_conversation_catchup_tool_is_removed():
     assert all('conversation_catchup' not in tools for tools in TOOL_GROUPS.values())
     assert 'generate_image' in TOOL_GROUPS['media']

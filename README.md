@@ -70,6 +70,7 @@ server administrators should be able to manage channels through Chloride.
 - Bot output globally disables Discord mentions. Model-generated user, role, `@here`, and `@everyone` text cannot notify anyone.
 - Public `/ask`, `/image`, `/edit-image`, `/analyze`, `/preview`, and `/summarize` replies identify who invoked the command. `/search` results remain private to the requester.
 - Set `SHOW_TIME_TAKEN: false` in `config.yaml` to hide the elapsed-time line in assistant replies (enabled by default for replies taking over five seconds).
+- Restart/rebuild the bot after editing `config.yaml`; settings are loaded at startup. `/status` shows whether the running bot has the time-taken footer enabled.
 
 ## Operations
 

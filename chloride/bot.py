@@ -642,7 +642,8 @@ class ChlorideBot(discord.Client):
                 f"Latency: {round(self.latency * 1000)}ms. "
                 f"Current channel: {'active' if channel_id in self.active_runs else 'idle'}; "
                 f"history entries: {history_count}; "
-                f"always-reply channels: {always_reply_text}."
+                f"always-reply channels: {always_reply_text}; "
+                f"time taken footer: {'enabled' if self.config.SHOW_TIME_TAKEN else 'disabled'}."
             )
             await self._ephemeral(interaction, text)
 

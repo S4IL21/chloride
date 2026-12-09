@@ -326,6 +326,23 @@ def test_time_taken_footer_can_be_disabled(monkeypatch):
         assert ('Time taken: 8.0s' in text) is show_time
 
 
+def test_status_reports_effective_time_footer_setting(tmp_path, monkeypatch):
+    engine = init_db(f"sqlite:///{tmp_path / 'bot.db'}")
+    bot = ChlorideBot(
+        _config(SHOW_TIME_TAKEN=False), SimpleNamespace(), 'test:model',
+        engine, intents=discord.Intents.none(),
+    )
+    bot._reject_blocked = AsyncMock(return_value=False)
+    bot._ephemeral = AsyncMock()
+    monkeypatch.setattr(discord.Client, 'latency', property(lambda self: 0.0))
+    interaction = SimpleNamespace(channel=SimpleNamespace(id=5), guild_id=None)
+
+    asyncio.run(bot.tree.get_command('status').callback(interaction))
+
+    assert 'time taken footer: disabled' in bot._ephemeral.await_args.args[1]
+    asyncio.run(bot.close())
+
+
 def test_live_context_is_part_of_user_request_not_system_instructions(tmp_path, monkeypatch):
     received = {}
 
