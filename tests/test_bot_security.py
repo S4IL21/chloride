@@ -318,7 +318,8 @@ def test_time_taken_footer_can_be_disabled(monkeypatch):
         bot._channel_lock = lambda channel_id: failing_lock()
         bot._author_still_allowed = lambda author: True
         channel = SimpleNamespace(id=5, guild=None, typing=typing, send=AsyncMock())
-        monkeypatch.setattr('chloride.bot.time.time', iter((0.0, 8.0)).__next__)
+        times = iter((0.0, 8.0))
+        monkeypatch.setattr('chloride.bot.time.time', lambda: next(times, 8.0))
 
         asyncio.run(bot._respond_in_channel(channel, ['question'], tier=Tier(), author=SimpleNamespace(id=42)))
 
